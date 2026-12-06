@@ -39,17 +39,20 @@ defmodule JasminEx.Messaging.RabbitMQ.Client do
     prefix <> "-retry." <> connector_id <> ".wait"
   end
 
-  def wait_queue_declare_opts(work_queue_name)
-      when is_binary(work_queue_name) and work_queue_name != "" do
+  def wait_queue_declare_opts(routing_key, opts \\ [])
+      when is_binary(routing_key) and routing_key != "" and is_list(opts) do
+    exchange = Keyword.get(opts, :exchange, "")
+    ttl_ms = Keyword.get(opts, :ttl_ms, @wait_queue_ttl_ms)
+
     [
       durable: true,
       arguments: [
         {"x-queue-type", :longstr, "quorum"},
         {"x-overflow", :longstr, "reject-publish"},
-        {"x-dead-letter-exchange", :longstr, ""},
-        {"x-dead-letter-routing-key", :longstr, work_queue_name},
+        {"x-dead-letter-exchange", :longstr, exchange},
+        {"x-dead-letter-routing-key", :longstr, routing_key},
         {"x-dead-letter-strategy", :longstr, "at-least-once"},
-        {"x-message-ttl", :long, @wait_queue_ttl_ms}
+        {"x-message-ttl", :long, ttl_ms}
       ]
     ]
   end

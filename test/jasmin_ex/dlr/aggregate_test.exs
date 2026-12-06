@@ -39,7 +39,7 @@ defmodule JasminEx.Dlr.AggregateTest do
       table: table
     } do
       request = request_fixture(%{total_segments: 3, deadline_s: 600, closed_retention_s: 300})
-      agg = Aggregate.new(request, 10_000)
+      assert %Aggregate{} = agg = Aggregate.new(request, 10_000)
 
       assert agg.gateway_id == "G1"
       assert agg.total_segments == 3
@@ -517,6 +517,43 @@ defmodule JasminEx.Dlr.AggregateTest do
       assert payload["reason"] == "SUBMIT_UNCONFIRMED"
       refute Map.has_key?(payload, "connector")
       assert payload["segments"] == [%{"index" => 1}]
+    end
+
+    test "expire_delivery closes open delivery as UNRESOLVED with DLR_TIMEOUT keeping intermediate evidence" do
+      agg = Aggregate.new(request_fixture(%{level: 2, total_segments: 2}), 1_000)
+
+      {agg, :not_requested} =
+        Aggregate.record_submit(agg, submit_input(%{segment_index: 1, raw_smsc_id: "s1"}), 1_100)
+
+      {agg, :not_requested} =
+        Aggregate.record_submit(agg, submit_input(%{segment_index: 2, raw_smsc_id: "s2"}), 1_200)
+
+      {agg, :open} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{
+            segment_index: 1,
+            raw_smsc_id: "s1",
+            status: "ENROUTE",
+            received_at_ms: 2_000
+          }),
+          2_000
+        )
+
+      {closed, {:closed, 2, payload}} = Aggregate.expire_delivery(agg, 3_601_000)
+      assert closed.delivery.status == :closed
+      assert closed.delivery.outcome == "UNRESOLVED"
+      assert closed.delivery.reason == "DLR_TIMEOUT"
+      assert payload["status"] == "UNRESOLVED"
+      assert payload["reason"] == "DLR_TIMEOUT"
+      assert payload["connector"] == "c1"
+
+      assert [
+               %{"index" => 1, "id_smsc" => "s1", "message_status" => "ENROUTE"},
+               %{"index" => 2, "id_smsc" => "s2"}
+             ] = payload["segments"]
+
+      assert {^closed, :already_closed} = Aggregate.expire_delivery(closed, 3_602_000)
     end
   end
 

@@ -320,6 +320,75 @@ defmodule JasminEx.Dlr.MapTest do
                DlrMap.put_reverse(store, reverse_attrs(%{segment_index: 2}), {Clock, 100})
     end
 
+    test "a reused SMSC id is taken over when the holding message has a closed delivery marker",
+         %{
+           store: store
+         } do
+      alias JasminEx.Dlr.ClosedRecord
+
+      assert :ok = DlrMap.register(store, request_attrs(%{level: 3}), {Clock, 0})
+      assert :ok = DlrMap.put_reverse(store, reverse_attrs(), {Clock, 0})
+
+      marker =
+        ClosedRecord.new_pending(
+          %{
+            job_id: "ev",
+            event_id: "ev",
+            gateway_id: "G1",
+            url: "https://example.com/dlr",
+            level: 2,
+            created_at_ms: 500,
+            deadline_ms: 10_000,
+            payload: %{
+              "schema_version" => 1,
+              "id" => "G1",
+              "level" => 2,
+              "status" => "DELIVERED",
+              "status_origin" => "gateway",
+              "total_segments" => 1,
+              "segments" => [%{"index" => 1}]
+            }
+          },
+          500,
+          300
+        )
+        |> ClosedRecord.shrink()
+
+      assert :ok = ClosedRecord.persist(store, marker, {Clock, 500})
+
+      # Even while G1's request record still exists (e.g., level 3 acceptance still open),
+      # G1's closed delivery marker allows G-new to take over the reused SMSC id.
+      assert :ok =
+               DlrMap.check_reverse_collision(
+                 store,
+                 reverse_attrs(%{gateway_id: "G-new"}),
+                 {Clock, 1_000}
+               )
+
+      assert :ok =
+               DlrMap.put_reverse(store, reverse_attrs(%{gateway_id: "G-new"}), {Clock, 1_000})
+
+      assert {:ok, record} = DlrMap.fetch_reverse(store, "c1", "00ab12", {Clock, 1_000})
+      assert record.gateway_id == "G-new"
+    end
+
+    test "expire_reverse shortens TTL only when the mapping still belongs to gateway_id", %{
+      store: store,
+      table: table
+    } do
+      assert :ok = DlrMap.put_reverse(store, reverse_attrs(%{expiry_s: 10_800}), {Clock, 1_000})
+
+      assert :ok = DlrMap.expire_reverse(store, "c1", "00ab12", "G1", 5_000, {Clock, 2_000})
+      assert {:ok, record} = DlrMap.fetch_reverse(store, "c1", "00ab12", {Clock, 2_000})
+      assert record.expires_at_ms == 5_000
+      assert MemoryStore.ttl(table, DlrMap.reverse_key("c1", "AB12")) == 3_000
+
+      # A different gateway_id must not shorten G1's mapping.
+      assert :ok = DlrMap.expire_reverse(store, "c1", "00ab12", "G-other", 2_500, {Clock, 2_000})
+      assert {:ok, still_g1} = DlrMap.fetch_reverse(store, "c1", "00ab12", {Clock, 2_000})
+      assert still_g1.expires_at_ms == 5_000
+    end
+
     test "a reused SMSC id is taken over when the holding message is closed", %{store: store} do
       assert :ok = DlrMap.put_reverse(store, reverse_attrs(), {Clock, 0})
 

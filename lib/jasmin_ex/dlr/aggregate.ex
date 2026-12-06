@@ -28,10 +28,41 @@ defmodule JasminEx.Dlr.Aggregate do
           closed_at_ms: integer() | nil
         }
 
-  @type t :: %{
+  @enforce_keys [
+    :gateway_id,
+    :connector_id,
+    :total_segments,
+    :level,
+    :deadline_s,
+    :closed_retention_s,
+    :created_at_ms,
+    :expires_at_ms,
+    :acceptance,
+    :delivery
+  ]
+  defstruct version: @version,
+            gateway_id: nil,
+            connector_id: nil,
+            correlation_group: nil,
+            total_segments: 1,
+            level: 1,
+            deadline_s: @default_window_s,
+            closed_retention_s: @default_window_s,
+            created_at_ms: 0,
+            first_dispatched_at_ms: nil,
+            deadline_at_ms: nil,
+            expires_at_ms: 0,
+            submit_proven: false,
+            wakeup_scheduled: false,
+            acceptance: nil,
+            delivery: nil,
+            segments: %{}
+
+  @type t :: %__MODULE__{
           version: pos_integer(),
           gateway_id: binary(),
           connector_id: binary(),
+          correlation_group: binary() | nil,
           total_segments: pos_integer(),
           level: 1 | 2 | 3,
           deadline_s: pos_integer(),
@@ -41,6 +72,7 @@ defmodule JasminEx.Dlr.Aggregate do
           deadline_at_ms: integer() | nil,
           expires_at_ms: integer(),
           submit_proven: boolean(),
+          wakeup_scheduled: boolean(),
           acceptance: stage_state(),
           delivery: stage_state(),
           segments: %{optional(pos_integer()) => map()}
@@ -64,10 +96,11 @@ defmodule JasminEx.Dlr.Aggregate do
     deadline_s = Map.get(request, :deadline_s, @default_window_s)
     closed_retention_s = Map.get(request, :closed_retention_s, @default_window_s)
 
-    %{
+    %__MODULE__{
       version: @version,
       gateway_id: request.gateway_id,
       connector_id: request.connector_id,
+      correlation_group: Map.get(request, :correlation_group, request.connector_id),
       total_segments: total_segments,
       level: request.level,
       deadline_s: deadline_s,
@@ -81,6 +114,31 @@ defmodule JasminEx.Dlr.Aggregate do
       delivery: initial_stage(request.level in [2, 3]),
       segments: %{}
     }
+  end
+
+  @doc "Returns the distinct non-empty raw SMSC ids correlated to this aggregate."
+  @spec reverse_smsc_ids(t()) :: [binary()]
+  def reverse_smsc_ids(%__MODULE__{segments: segments}) do
+    segments
+    |> Map.values()
+    |> Enum.flat_map(&segment_smsc_ids/1)
+    |> Enum.uniq()
+  end
+
+  defp segment_smsc_ids(segment) do
+    submit_id =
+      case Map.get(segment, :submit) do
+        %{raw_smsc_id: id, uncorrelatable: false} when is_binary(id) and id != "" -> [id]
+        _other -> []
+      end
+
+    delivery_id =
+      case Map.get(segment, :delivery) do
+        %{raw_smsc_id: id} when is_binary(id) and id != "" -> [id]
+        _other -> []
+      end
+
+    submit_id ++ delivery_id
   end
 
   @spec acceptance_open?(t()) :: boolean()
@@ -184,6 +242,26 @@ defmodule JasminEx.Dlr.Aggregate do
     end
   end
 
+  @spec mark_wakeup_scheduled(t()) :: t()
+  def mark_wakeup_scheduled(%__MODULE__{} = aggregate),
+    do: %{aggregate | wakeup_scheduled: true}
+
+  @doc """
+  Closes an open delivery stage as `UNRESOLVED` with reason `DLR_TIMEOUT` when
+  the delivery decision deadline has passed.
+  """
+  @spec expire_delivery(t(), integer()) ::
+          {t(), :not_requested | :already_closed | {:closed, 2, map()}}
+  def expire_delivery(%__MODULE__{delivery: %{status: :not_requested}} = aggregate, _now_ms),
+    do: {aggregate, :not_requested}
+
+  def expire_delivery(%__MODULE__{delivery: %{status: :closed}} = aggregate, _now_ms),
+    do: {aggregate, :already_closed}
+
+  def expire_delivery(%__MODULE__{} = aggregate, now_ms) when is_integer(now_ms) do
+    close_delivery(aggregate, "UNRESOLVED", "DLR_TIMEOUT", now_ms)
+  end
+
   @spec persist(StateStore.store(), t(), {module(), term()}) ::
           :ok | {:error | :ambiguous, term()}
   def persist(store, aggregate, clock) when is_map(aggregate) do
@@ -209,11 +287,12 @@ defmodule JasminEx.Dlr.Aggregate do
   end
 
   @spec encode(t()) :: {:ok, binary()} | {:error, {:malformed_aggregate, atom()}}
-  def encode(%{version: @version} = aggregate) do
+  def encode(%__MODULE__{version: @version} = aggregate) do
     payload = %{
       "version" => @version,
       "gateway_id" => aggregate.gateway_id,
       "connector_id" => aggregate.connector_id,
+      "correlation_group" => aggregate.correlation_group || aggregate.connector_id,
       "total_segments" => aggregate.total_segments,
       "level" => aggregate.level,
       "deadline_s" => aggregate.deadline_s,
@@ -223,6 +302,7 @@ defmodule JasminEx.Dlr.Aggregate do
       "deadline_at_ms" => encode_nullable(aggregate.deadline_at_ms),
       "expires_at_ms" => aggregate.expires_at_ms,
       "submit_proven" => aggregate.submit_proven,
+      "wakeup_scheduled" => aggregate.wakeup_scheduled,
       "acceptance" => encode_stage(aggregate.acceptance),
       "delivery" => encode_stage(aggregate.delivery),
       "segments" => encode_segments(aggregate.segments)
@@ -298,7 +378,7 @@ defmodule JasminEx.Dlr.Aggregate do
         existing -> merge_uncorrelatable(existing, input)
       end
 
-    put_in(aggregate.segments[index], %{segment | submit: submit})
+    %{aggregate | segments: Map.put(aggregate.segments, index, %{segment | submit: submit})}
   end
 
   defp build_submit_evidence(input) do
@@ -332,7 +412,7 @@ defmodule JasminEx.Dlr.Aggregate do
       received_at_ms: Map.fetch!(input, :received_at_ms)
     }
 
-    put_in(aggregate.segments[index], %{segment | delivery: delivery})
+    %{aggregate | segments: Map.put(aggregate.segments, index, %{segment | delivery: delivery})}
   end
 
   defp close_delivery(aggregate, status, reason, now_ms) do
@@ -415,10 +495,11 @@ defmodule JasminEx.Dlr.Aggregate do
          {:ok, delivery} <- decode_stage(map["delivery"]),
          {:ok, segments} <- decode_segments(map["segments"], total) do
       {:ok,
-       %{
+       %__MODULE__{
          version: @version,
          gateway_id: gateway_id,
          connector_id: connector_id,
+         correlation_group: Map.get(map, "correlation_group") || connector_id,
          total_segments: total,
          level: level,
          deadline_s: deadline_s,
@@ -428,6 +509,7 @@ defmodule JasminEx.Dlr.Aggregate do
          deadline_at_ms: deadline_at_ms,
          expires_at_ms: expires_at_ms,
          submit_proven: submit_proven,
+         wakeup_scheduled: Map.get(map, "wakeup_scheduled", false) == true,
          acceptance: acceptance,
          delivery: delivery,
          segments: segments

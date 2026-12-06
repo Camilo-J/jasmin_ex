@@ -43,6 +43,51 @@ defmodule JasminEx.Messaging.RabbitMQ.TopicTopologyTest do
     assert names.lookup == "jasmin_ex.dlr.lookup.v1"
     assert names.http == "jasmin_ex.dlr.http.v1"
     assert names.dead == "jasmin_ex.dlr.dead.v1"
+
+    assert names.deadline_wait == %{
+             "1h" => "jasmin_ex.dlr.deadline.wait.1h",
+             "10m" => "jasmin_ex.dlr.deadline.wait.10m",
+             "1m" => "jasmin_ex.dlr.deadline.wait.1m",
+             "10s" => "jasmin_ex.dlr.deadline.wait.10s"
+           }
+  end
+
+  test "declares tiered deadline wait queues after binding lookup and dead-letters them to dlr.deadline" do
+    agent = Fake.start(%{})
+    assert :ok = TopicTopology.declare(Fake.channel(agent), prefix: "jasmin_ex.dlr", client: Fake)
+    events = Fake.events(agent)
+
+    lookup_bound_at =
+      Enum.find_index(events, fn
+        {:bind_queue, "jasmin_ex.dlr.lookup.v1", "messaging", [routing_key: "dlr.*"]} -> true
+        _other -> false
+      end)
+
+    assert is_integer(lookup_bound_at)
+
+    for {tier, ttl_ms} <- [{"1h", 3_600_000}, {"10m", 600_000}, {"1m", 60_000}, {"10s", 10_000}] do
+      queue = "jasmin_ex.dlr.deadline.wait." <> tier
+
+      declared_at =
+        Enum.find_index(events, fn
+          {:declare_queue, ^queue, _opts} -> true
+          _other -> false
+        end)
+
+      assert is_integer(declared_at) and declared_at > lookup_bound_at
+
+      {:declare_queue, ^queue, opts} = Enum.at(events, declared_at)
+      args = opts[:arguments]
+      assert opts[:durable] == true
+      assert arg(args, "x-queue-type") == "quorum"
+      assert arg(args, "x-overflow") == "reject-publish"
+      assert arg(args, "x-dead-letter-exchange") == "messaging"
+      assert arg(args, "x-dead-letter-routing-key") == "dlr.deadline"
+      assert arg(args, "x-dead-letter-strategy") == "at-least-once"
+      assert arg(args, "x-message-ttl") == ttl_ms
+
+      assert {:bind_queue, queue, "messaging", [routing_key: "dlr_deadline.wait." <> tier]} in events
+    end
   end
 
   test "lookup queue arguments are quorum delayed-retry with 10s min=max" do

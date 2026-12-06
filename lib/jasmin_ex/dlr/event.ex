@@ -24,6 +24,12 @@ defmodule JasminEx.Dlr.Event do
     "#{connector_id}:#{gateway_id}:#{segment_index}:#{attempt}:submit_outcome"
   end
 
+  @spec deadline_event_id(binary(), integer(), pos_integer()) :: binary()
+  def deadline_event_id(gateway_id, deadline_at_ms, hop \\ 1)
+      when is_binary(gateway_id) and is_integer(deadline_at_ms) and is_integer(hop) and hop > 0 do
+    "deadline:#{gateway_id}:#{deadline_at_ms}:#{hop}"
+  end
+
   @spec receipt_event_id(binary(), Receipt.t()) :: binary()
   def receipt_event_id(connector_id, %Receipt{} = receipt) when is_binary(connector_id) do
     material =
@@ -49,6 +55,7 @@ defmodule JasminEx.Dlr.Event do
   def encode(%{kind: :submit_sm_resp} = event), do: encode_submit(event)
   def encode(%{kind: :submit_outcome} = event), do: encode_submit_outcome(event)
   def encode(%{kind: :deliver_sm} = event), do: encode_receipt(event)
+  def encode(%{kind: :deadline} = event), do: encode_deadline(event)
   def encode(_event), do: {:error, :unknown_kind}
 
   @spec decode(binary()) :: {:ok, map()} | {:error, atom()}
@@ -161,6 +168,38 @@ defmodule JasminEx.Dlr.Event do
   end
 
   defp encode_receipt(_event), do: {:error, :invalid_event}
+
+  defp encode_deadline(event) do
+    with {:ok, gateway_id} <- required(event, :gateway_id),
+         {:ok, deadline_at_ms} <- required_int(event, :deadline_at_ms),
+         {:ok, hop} <- optional_pos_int(event, :hop, 1) do
+      {:ok,
+       json(%{
+         "version" => 1,
+         "kind" => "deadline",
+         "event_id" => deadline_event_id(gateway_id, deadline_at_ms, hop),
+         "gateway_id" => gateway_id,
+         "deadline_at_ms" => deadline_at_ms,
+         "hop" => hop
+       })}
+    end
+  end
+
+  defp decode_kind("deadline", map) do
+    with {:ok, event_id} <- required(map, "event_id"),
+         {:ok, gateway_id} <- required(map, "gateway_id"),
+         {:ok, deadline_at_ms} <- required_int(map, "deadline_at_ms"),
+         {:ok, hop} <- optional_pos_int(map, "hop", 1) do
+      {:ok,
+       %{
+         kind: :deadline,
+         event_id: event_id,
+         gateway_id: gateway_id,
+         deadline_at_ms: deadline_at_ms,
+         hop: hop
+       }}
+    end
+  end
 
   defp decode_kind("submit_sm_resp", map) do
     with {:ok, event_id} <- required(map, "event_id"),

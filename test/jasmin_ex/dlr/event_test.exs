@@ -176,6 +176,25 @@ defmodule JasminEx.Dlr.EventTest do
     end
   end
 
+  describe "deadline codec" do
+    test "round-trips a deadline wake-up event with hop-scoped event id" do
+      event = %{
+        kind: :deadline,
+        gateway_id: "G1",
+        deadline_at_ms: 3_601_000,
+        hop: 2
+      }
+
+      assert {:ok, binary} = Event.encode(event)
+      assert {:ok, decoded} = Event.decode(binary)
+      assert decoded.kind == :deadline
+      assert decoded.gateway_id == "G1"
+      assert decoded.deadline_at_ms == 3_601_000
+      assert decoded.hop == 2
+      assert decoded.event_id == "deadline:G1:3601000:2"
+    end
+  end
+
   describe "decode/1" do
     test "rejects an unknown version" do
       binary = ~s({"version":2,"kind":"deliver_sm"})
