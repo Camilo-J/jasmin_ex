@@ -123,6 +123,67 @@ defmodule JasminEx.Dlr.Aggregate do
     end
   end
 
+  @doc """
+  Records a segment's delivery receipt and evaluates level-2 delivery closure.
+  """
+  @spec record_receipt(t(), map(), integer()) ::
+          {t(), :open | :not_requested | :already_closed | {:closed, 2, map()}}
+  def record_receipt(aggregate, input, now_ms)
+      when is_map(aggregate) and is_map(input) and is_integer(now_ms) do
+    index = Map.get(input, :segment_index, 1)
+
+    cond do
+      aggregate.delivery.status == :not_requested ->
+        {aggregate, :not_requested}
+
+      aggregate.delivery.status == :closed ->
+        {aggregate, :already_closed}
+
+      index not in 1..aggregate.total_segments ->
+        {aggregate, :open}
+
+      true ->
+        aggregate
+        |> mark_submit_proven(true)
+        |> put_segment_delivery(index, input)
+        |> evaluate_delivery(now_ms)
+    end
+  end
+
+  @doc """
+  Evaluates level-2 delivery closure from the aggregate's current segment
+  evidence (definitive failure, all delivered, or early `SUBMIT_UNCONFIRMED`).
+  """
+  @spec evaluate_delivery(t(), integer()) ::
+          {t(), :open | :not_requested | :already_closed | {:closed, 2, map()}}
+  def evaluate_delivery(%{delivery: %{status: :not_requested}} = aggregate, _now_ms),
+    do: {aggregate, :not_requested}
+
+  def evaluate_delivery(%{delivery: %{status: :closed}} = aggregate, _now_ms),
+    do: {aggregate, :already_closed}
+
+  def evaluate_delivery(aggregate, now_ms) when is_integer(now_ms) do
+    segments =
+      for index <- 1..aggregate.total_segments do
+        Map.get(aggregate.segments, index, %{submit: nil, delivery: nil})
+      end
+
+    cond do
+      Enum.any?(segments, &segment_failed?/1) ->
+        close_delivery(aggregate, "FAILED", nil, now_ms)
+
+      Enum.all?(segments, &segment_delivered?/1) ->
+        close_delivery(aggregate, "DELIVERED", nil, now_ms)
+
+      Enum.any?(segments, &segment_uncorrelatable?/1) and
+          Enum.all?(segments, &segment_decided_or_uncorrelatable?/1) ->
+        close_delivery(aggregate, "UNRESOLVED", "SUBMIT_UNCONFIRMED", now_ms)
+
+      true ->
+        {aggregate, :open}
+    end
+  end
+
   @spec persist(StateStore.store(), t(), {module(), term()}) ::
           :ok | {:error | :ambiguous, term()}
   def persist(store, aggregate, clock) when is_map(aggregate) do
@@ -253,6 +314,48 @@ defmodule JasminEx.Dlr.Aggregate do
     do: %{existing | uncorrelatable: true}
 
   defp merge_uncorrelatable(existing, _input), do: existing
+
+  defp put_segment_delivery(aggregate, index, input) do
+    segment = Map.get(aggregate.segments, index, %{submit: nil, delivery: nil})
+    status = Map.fetch!(input, :status)
+
+    delivery = %{
+      classification: Payload.classify(status),
+      status: status,
+      raw_smsc_id: Map.get(input, :raw_smsc_id),
+      err: Map.get(input, :err),
+      sub: Map.get(input, :sub),
+      dlvrd: Map.get(input, :dlvrd),
+      subdate: Map.get(input, :subdate),
+      donedate: Map.get(input, :donedate),
+      text: Map.get(input, :text),
+      received_at_ms: Map.fetch!(input, :received_at_ms)
+    }
+
+    put_in(aggregate.segments[index], %{segment | delivery: delivery})
+  end
+
+  defp close_delivery(aggregate, status, reason, now_ms) do
+    closed = %{
+      aggregate
+      | delivery: %{status: :closed, outcome: status, reason: reason, closed_at_ms: now_ms}
+    }
+
+    {closed, {:closed, 2, Payload.delivery_from_aggregate(closed, status, reason)}}
+  end
+
+  defp segment_failed?(%{delivery: %{classification: :failed}}), do: true
+  defp segment_failed?(%{submit: %{outcome: :failed}}), do: true
+  defp segment_failed?(_segment), do: false
+
+  defp segment_delivered?(%{delivery: %{classification: :delivered}}), do: true
+  defp segment_delivered?(_segment), do: false
+
+  defp segment_uncorrelatable?(%{submit: %{uncorrelatable: true}}), do: true
+  defp segment_uncorrelatable?(_segment), do: false
+
+  defp segment_decided_or_uncorrelatable?(segment),
+    do: segment_delivered?(segment) or segment_uncorrelatable?(segment)
 
   defp evaluate_acceptance(%{acceptance: %{status: :not_requested}} = aggregate, _now_ms),
     do: {aggregate, :not_requested}

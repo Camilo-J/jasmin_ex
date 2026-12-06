@@ -52,11 +52,12 @@ defmodule JasminEx.Dlr.LookupTest do
     assert plan.cleanup == nil
   end
 
-  test "failed submit only produces level 1 callback for requested levels 1 and 3" do
+  test "failed submit produces level 1 and/or level 2 FAILED callbacks for requested levels" do
     event = %{submit_event() | status: "ESME_RSUBMITFAIL", raw_smsc_id: nil}
 
     for level <- [1, 3] do
       assert {:ok, plan} = Lookup.plan(event, request: {:ok, %{@request | level: level}})
+      assert plan.job.level == 1
       assert plan.job.payload["status"] == "FAILED"
 
       assert plan.job.payload["segments"] == [
@@ -67,8 +68,10 @@ defmodule JasminEx.Dlr.LookupTest do
       assert plan.reverse == nil
     end
 
-    assert {:terminal, :submit_failed_without_callback} =
-             Lookup.plan(event, request: {:ok, %{@request | level: 2}})
+    assert {:ok, level2} = Lookup.plan(event, request: {:ok, %{@request | level: 2}})
+    assert level2.job.level == 2
+    assert level2.job.payload["status"] == "FAILED"
+    assert level2.cleanup == {:request, "G1"}
   end
 
   test "submit request with an unsupported level is terminal instead of crashing" do

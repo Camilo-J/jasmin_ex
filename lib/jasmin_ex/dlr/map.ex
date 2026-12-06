@@ -66,12 +66,44 @@ defmodule JasminEx.Dlr.Map do
     end
   end
 
+  @doc """
+  Read-only check for whether writing `attrs` as a reverse mapping would
+  collide with a different open message or segment.
+  """
+  @spec check_reverse_collision(StateStore.store(), map(), {module(), term()}) ::
+          :ok | {:error, term()}
+  def check_reverse_collision(store, attrs, clock) when is_map(attrs) do
+    with {:ok, record} <- build_reverse(attrs, now_ms(clock)) do
+      key = reverse_key(record.correlation_group, record.normalized_smsc_id)
+
+      case fetch_typed(store, key, @reverse_kind, clock) do
+        :missing -> :ok
+        {:ok, existing} -> check_existing_reverse(store, existing, record, clock)
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
   @spec fetch_reverse(StateStore.store(), binary(), binary(), {module(), term()}) ::
           {:ok, map()} | :missing | {:error, term()}
   def fetch_reverse(store, correlation_group, raw_smsc_id, clock)
       when is_binary(correlation_group) and is_binary(raw_smsc_id) do
     with {:ok, normalized} <- normalize_smsc_id(raw_smsc_id) do
       fetch_typed(store, reverse_key(correlation_group, normalized), @reverse_kind, clock)
+    end
+  end
+
+  defp check_existing_reverse(store, existing, record, clock) do
+    case compare_reverse(existing, record) do
+      :ok ->
+        :ok
+
+      {:error, :reverse_collision} = collision ->
+        case fetch_request(store, existing.gateway_id, clock) do
+          :missing -> :ok
+          {:ok, _open} -> collision
+          {:error, _reason} = error -> error
+        end
     end
   end
 

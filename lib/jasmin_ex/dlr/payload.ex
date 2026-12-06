@@ -29,6 +29,18 @@ defmodule JasminEx.Dlr.Payload do
   def classify(status) when status in @failure_statuses, do: :failed
   def classify(_status), do: :intermediate
 
+  @doc "Delivery (level 2) payload for an open/closed aggregate."
+  @spec delivery_from_aggregate(map(), String.t(), String.t() | nil) :: map()
+  def delivery_from_aggregate(aggregate, status, reason \\ nil)
+      when is_map(aggregate) and is_binary(status) do
+    segments =
+      for index <- 1..aggregate.total_segments do
+        delivery_segment(index, Map.get(aggregate.segments, index))
+      end
+
+    aggregate_root(aggregate, 2, status, reason, segments)
+  end
+
   @doc "Submission acceptance (level 1) payload for an open/closed aggregate."
   @spec acceptance_from_aggregate(map(), String.t()) :: map()
   def acceptance_from_aggregate(aggregate, status) when is_map(aggregate) and is_binary(status) do
@@ -41,7 +53,7 @@ defmodule JasminEx.Dlr.Payload do
         |> put_evidence("message_status", Map.get(submit, :status))
       end
 
-    aggregate_root(aggregate, 1, status, segments)
+    aggregate_root(aggregate, 1, status, nil, segments)
   end
 
   @doc "Submission acceptance (level 1) payload for a single-segment message."
@@ -71,7 +83,29 @@ defmodule JasminEx.Dlr.Payload do
     root(request, 2, status, [segment])
   end
 
-  defp aggregate_root(aggregate, level, status, segments) do
+  defp delivery_segment(index, %{delivery: delivery, submit: submit}) when is_map(delivery) do
+    submit_smsc_id = if is_map(submit), do: Map.get(submit, :raw_smsc_id), else: nil
+
+    Enum.reduce(
+      @receipt_fields,
+      %{"index" => index, "message_status" => delivery.status},
+      fn {key, field}, acc -> put_evidence(acc, key, Map.get(delivery, field)) end
+    )
+    |> put_evidence("id_smsc", Map.get(delivery, :raw_smsc_id) || submit_smsc_id)
+    |> Map.put("received_at", received_at(delivery.received_at_ms))
+  end
+
+  defp delivery_segment(index, %{submit: %{outcome: :failed} = submit}) do
+    put_evidence(%{"index" => index}, "message_status", Map.get(submit, :status))
+  end
+
+  defp delivery_segment(index, %{submit: %{outcome: :accepted} = submit}) do
+    put_evidence(%{"index" => index}, "id_smsc", Map.get(submit, :raw_smsc_id))
+  end
+
+  defp delivery_segment(index, _segment), do: %{"index" => index}
+
+  defp aggregate_root(aggregate, level, status, reason, segments) do
     %{
       "schema_version" => @schema_version,
       "id" => aggregate.gateway_id,
@@ -82,6 +116,7 @@ defmodule JasminEx.Dlr.Payload do
       "segments" => segments
     }
     |> maybe_put_connector(aggregate)
+    |> maybe_put_reason(reason)
   end
 
   defp maybe_put_connector(payload, %{submit_proven: true, connector_id: connector_id})
@@ -90,6 +125,11 @@ defmodule JasminEx.Dlr.Payload do
   end
 
   defp maybe_put_connector(payload, _aggregate), do: payload
+
+  defp maybe_put_reason(payload, nil), do: payload
+
+  defp maybe_put_reason(payload, reason) when is_binary(reason),
+    do: Map.put(payload, "reason", reason)
 
   defp root(request, level, status, segments) do
     %{

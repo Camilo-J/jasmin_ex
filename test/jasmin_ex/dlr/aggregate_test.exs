@@ -282,6 +282,244 @@ defmodule JasminEx.Dlr.AggregateTest do
     end
   end
 
+  describe "delivery aggregation and early closure (level 2)" do
+    test "closes as DELIVERED once every segment receives DELIVRD in index order" do
+      agg = Aggregate.new(request_fixture(%{level: 2, total_segments: 2}), 1_000)
+
+      {agg, :not_requested} =
+        Aggregate.record_submit(agg, submit_input(%{segment_index: 1, raw_smsc_id: "s1"}), 1_100)
+
+      {agg, :not_requested} =
+        Aggregate.record_submit(agg, submit_input(%{segment_index: 2, raw_smsc_id: "s2"}), 1_200)
+
+      {agg, :open} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{segment_index: 2, raw_smsc_id: "s2", received_at_ms: 2_000}),
+          2_000
+        )
+
+      {agg, {:closed, 2, payload}} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{segment_index: 1, raw_smsc_id: "s1", received_at_ms: 2_500}),
+          2_500
+        )
+
+      assert agg.delivery.status == :closed
+      assert agg.delivery.outcome == "DELIVERED"
+      assert Aggregate.all_closed?(agg)
+      assert payload["status"] == "DELIVERED"
+      assert payload["connector"] == "c1"
+      assert payload["total_segments"] == 2
+      refute Map.has_key?(payload, "reason")
+
+      assert [
+               %{
+                 "index" => 1,
+                 "id_smsc" => "s1",
+                 "message_status" => "DELIVRD",
+                 "received_at" => "1970-01-01T00:00:02.500Z"
+               },
+               %{
+                 "index" => 2,
+                 "id_smsc" => "s2",
+                 "message_status" => "DELIVRD",
+                 "received_at" => "1970-01-01T00:00:02.000Z"
+               }
+             ] = payload["segments"]
+    end
+
+    test "intermediate receipts update latest evidence without closing and remain visible on failure" do
+      agg = Aggregate.new(request_fixture(%{level: 2, total_segments: 2}), 1_000)
+
+      {agg, :open} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{
+            segment_index: 1,
+            raw_smsc_id: "s1",
+            status: "ACCEPTD",
+            received_at_ms: 2_000
+          }),
+          2_000
+        )
+
+      assert agg.delivery.status == :open
+      assert agg.segments[1].delivery.status == "ACCEPTD"
+
+      {_agg, {:closed, 2, payload}} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{
+            segment_index: 2,
+            raw_smsc_id: "s2",
+            status: "UNDELIV",
+            err: "010",
+            received_at_ms: 2_500
+          }),
+          2_500
+        )
+
+      assert payload["status"] == "FAILED"
+      refute Map.has_key?(payload, "reason")
+
+      assert [
+               %{"index" => 1, "id_smsc" => "s1", "message_status" => "ACCEPTD"},
+               %{"index" => 2, "id_smsc" => "s2", "message_status" => "UNDELIV", "err" => "010"}
+             ] = payload["segments"]
+    end
+
+    test "last observed receipt wins while open and closed delivery never reopens" do
+      agg = Aggregate.new(request_fixture(%{level: 2, total_segments: 2}), 1_000)
+
+      {agg, :open} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{segment_index: 1, raw_smsc_id: "s1", status: "DELIVRD"}),
+          2_000
+        )
+
+      {agg, {:closed, 2, payload}} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{segment_index: 1, raw_smsc_id: "s1", status: "EXPIRED"}),
+          2_100
+        )
+
+      assert payload["status"] == "FAILED"
+
+      assert [%{"index" => 1, "message_status" => "EXPIRED"}, %{"index" => 2}] =
+               payload["segments"]
+
+      {again, :already_closed} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{segment_index: 1, raw_smsc_id: "s1", status: "DELIVRD"}),
+          2_200
+        )
+
+      assert again.delivery.outcome == "FAILED"
+      assert again.segments[1].delivery.status == "EXPIRED"
+    end
+
+    test "definitive submit failure closes delivery immediately while preserving sibling evidence" do
+      agg = Aggregate.new(request_fixture(%{level: 2, total_segments: 2}), 1_000)
+
+      {agg, :not_requested} =
+        Aggregate.record_submit(agg, submit_input(%{segment_index: 1, raw_smsc_id: "s1"}), 1_100)
+
+      {agg, :open} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{segment_index: 1, raw_smsc_id: "s1", status: "DELIVRD"}),
+          1_500
+        )
+
+      {agg, :not_requested} =
+        Aggregate.record_submit(
+          agg,
+          submit_input(%{
+            segment_index: 2,
+            outcome: :failed,
+            status: "ESME_RINVDSTADR",
+            raw_smsc_id: nil,
+            submit_proven: true,
+            uncorrelatable: true
+          }),
+          1_600
+        )
+
+      {agg, {:closed, 2, payload}} = Aggregate.evaluate_delivery(agg, 1_600)
+      assert agg.delivery.outcome == "FAILED"
+      assert payload["status"] == "FAILED"
+      assert payload["connector"] == "c1"
+
+      assert [
+               %{"index" => 1, "id_smsc" => "s1", "message_status" => "DELIVRD"},
+               %{"index" => 2, "message_status" => "ESME_RINVDSTADR"}
+             ] = payload["segments"]
+    end
+
+    test "closes early as UNRESOLVED with SUBMIT_UNCONFIRMED once no segment can change outcome" do
+      agg = Aggregate.new(request_fixture(%{level: 2, total_segments: 2}), 1_000)
+
+      {agg, :not_requested} =
+        Aggregate.record_submit(
+          agg,
+          submit_input(%{
+            segment_index: 1,
+            outcome: :unresolved,
+            status: nil,
+            raw_smsc_id: nil,
+            submit_proven: false,
+            uncorrelatable: true
+          }),
+          1_100
+        )
+
+      # Segment 2 is not submitted yet, so delivery stays open.
+      {agg, :open} = Aggregate.evaluate_delivery(agg, 1_100)
+
+      {agg, :not_requested} =
+        Aggregate.record_submit(agg, submit_input(%{segment_index: 2, raw_smsc_id: "s2"}), 1_200)
+
+      # Segment 2 can still receive a receipt, so delivery stays open.
+      {agg, :open} = Aggregate.evaluate_delivery(agg, 1_200)
+
+      # Intermediate receipt on segment 2 still leaves outcome undecided.
+      {agg, :open} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{segment_index: 2, raw_smsc_id: "s2", status: "ENROUTE"}),
+          1_300
+        )
+
+      # DELIVRD on segment 2 means every segment is decided or uncorrelatable -> SUBMIT_UNCONFIRMED.
+      {agg, {:closed, 2, payload}} =
+        Aggregate.record_receipt(
+          agg,
+          receipt_input(%{segment_index: 2, raw_smsc_id: "s2", status: "DELIVRD"}),
+          1_400
+        )
+
+      assert agg.delivery.outcome == "UNRESOLVED"
+      assert agg.delivery.reason == "SUBMIT_UNCONFIRMED"
+      assert payload["status"] == "UNRESOLVED"
+      assert payload["reason"] == "SUBMIT_UNCONFIRMED"
+      assert payload["connector"] == "c1"
+
+      assert [
+               %{"index" => 1},
+               %{"index" => 2, "id_smsc" => "s2", "message_status" => "DELIVRD"}
+             ] = payload["segments"]
+    end
+
+    test "single uncorrelatable segment closes immediately without connector when submit unproven" do
+      agg = Aggregate.new(request_fixture(%{level: 2, total_segments: 1}), 1_000)
+
+      {agg, :not_requested} =
+        Aggregate.record_submit(
+          agg,
+          submit_input(%{
+            segment_index: 1,
+            outcome: :unresolved,
+            status: nil,
+            raw_smsc_id: nil,
+            submit_proven: false,
+            uncorrelatable: true
+          }),
+          1_100
+        )
+
+      {_agg, {:closed, 2, payload}} = Aggregate.evaluate_delivery(agg, 1_100)
+      assert payload["status"] == "UNRESOLVED"
+      assert payload["reason"] == "SUBMIT_UNCONFIRMED"
+      refute Map.has_key?(payload, "connector")
+      assert payload["segments"] == [%{"index" => 1}]
+    end
+  end
+
   defp request_fixture(overrides) do
     Map.merge(
       %{
@@ -310,6 +548,24 @@ defmodule JasminEx.Dlr.AggregateTest do
         submit_proven: true,
         uncorrelatable: false,
         dispatched_at_ms: 1_000
+      },
+      overrides
+    )
+  end
+
+  defp receipt_input(overrides) do
+    Map.merge(
+      %{
+        segment_index: 1,
+        raw_smsc_id: "s1",
+        status: "DELIVRD",
+        err: "000",
+        sub: "001",
+        dlvrd: "001",
+        subdate: "2601011200",
+        donedate: "2601011201",
+        text: "hello",
+        received_at_ms: 2_000
       },
       overrides
     )
