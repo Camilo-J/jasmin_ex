@@ -10,9 +10,11 @@ For multipart requests, the HTTP runtime plans the encoded payload, allocates on
 
 UDH children prepend the six-octet `<<5, 0, 3, reference, count, index>>` header and set UDHI (`esm_class: 0x40`). SAR children leave the encoded payload untouched and carry a complete SAR TLV trio; the shared effective reference is still `1..255` and is encoded in SAR's 16-bit reference field. The process-local allocator is shared by UDH and SAR, cycles from 1 through 255, and resets on process restart. It makes no durable reservation or collision-free guarantee; durable collision-aware allocation is tracked in [issue #120](https://github.com/Camilo-J/jasmin_ex/issues/120).
 
-Multipart requests with enabled DLR return HTTP 400 `multipart_dlr_not_supported` before billing, callback registration, or queue publication. Short legacy messages keep their DLR behavior. Multipart DLR aggregation/replication is intentionally not implemented.
-
-The [agreed multipart DLR design](dlr-handling.md#multipart-dlr--agreed-design-not-implemented) records the planned aggregate contract, configurable decision deadline, minimal Redis retention policy, and remaining decisions. It is not implemented and does not change the current rejection above.
+Multipart requests with enabled DLR are accepted and aggregated under the
+[unified JSON DLR contract](dlr-handling.md#unified-dlr-contract). Each child
+segment sets `registered_delivery: 1`, and the lookup worker aggregates
+acceptance (`level: 1`) and delivery (`level: 2`) callbacks across all segments
+under the parent message gateway id.
 
 `JasminEx.Billing.Bill.new/1` optionally accepts `segment_count` as an integer `1..255`. Omit it to keep the existing single-segment bill. `rate_minor` is still the per-segment unit price; the constructed bill stores `unit * N` as total `rate_minor` and `N` as `quota_debit`. Rounding splits the unit rate first, then multiplies precharge and remainder by `N`. Explicit `nil` or any other invalid count returns `{:error, :invalid_segment_count}`. A total past signed int64 returns `{:error, :amount_overflow}`. Count `255` is the representational protocol bound; the HTTP planner's configurable user max (default `5`) is unchanged. This constructor does not activate HTTP multipart billing.
 

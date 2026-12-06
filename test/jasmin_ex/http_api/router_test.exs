@@ -272,9 +272,9 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert_no_submit(env)
     end
 
-    test "multipart DLR is rejected before billing or publication", %{tmp_dir: tmp_dir} do
+    test "multipart DLR registers correlation with total_segments and sets registered_delivery on every child",
+         %{tmp_dir: tmp_dir} do
       env = start_http(tmp_dir, dlr: :enabled, concat: :udh, max_segments: 5)
-      before = billing_view(Routing.snapshot(env.router))
 
       conn =
         request(
@@ -284,14 +284,30 @@ defmodule JasminEx.HttpApi.RouterTest do
           Map.merge(send_fields(), %{
             "content" => String.duplicate("a", 255),
             "dlr" => "yes",
+            "dlr-level" => "3",
             "dlr-url" => "http://example.com/dlr"
           })
         )
 
-      assert_error(conn, 400, :multipart_dlr_not_supported)
-      assert FakeQueue.envelopes(env.queue) == []
-      assert billing_view(Routing.snapshot(env.router)) == before
-      assert dlr_empty?(env)
+      assert conn.status == 200
+      gateway_id = String.trim(conn.resp_body)
+      envelopes = FakeQueue.envelopes(env.queue)
+      assert length(envelopes) == 2
+
+      assert Enum.all?(envelopes, fn env ->
+               env.submit_sm.registered_delivery == 1 and env.segment.bill_id == gateway_id
+             end)
+
+      assert {:ok, record} =
+               JasminEx.Dlr.Map.fetch_request(
+                 env.opts.dlr_store,
+                 gateway_id,
+                 {JasminEx.MtSubmitPipeline.Production, :system}
+               )
+
+      assert record.total_segments == 2
+      assert record.level == 3
+      assert record.url == "http://example.com/dlr"
     end
 
     test "server multipart settings reach the production pipeline for legacy messages", %{

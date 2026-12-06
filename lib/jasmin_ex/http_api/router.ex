@@ -249,9 +249,6 @@ defmodule JasminEx.HttpApi.Router do
 
   defp require_dlr_available(_opts, %DlrRequest{enabled: true}), do: {:error, :dlr_unavailable}
 
-  defp send_response({:error, {:bill, :multipart_dlr_not_supported}}),
-    do: {400, "error:multipart_dlr_not_supported\n"}
-
   defp send_response(result), do: Response.from(result)
 
   defp require_param(params, key, reason) do
