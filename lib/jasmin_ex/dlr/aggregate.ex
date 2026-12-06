@@ -28,10 +28,40 @@ defmodule JasminEx.Dlr.Aggregate do
           closed_at_ms: integer() | nil
         }
 
-  @type t :: %{
+  @enforce_keys [
+    :gateway_id,
+    :connector_id,
+    :total_segments,
+    :level,
+    :deadline_s,
+    :closed_retention_s,
+    :created_at_ms,
+    :expires_at_ms,
+    :acceptance,
+    :delivery
+  ]
+  defstruct version: @version,
+            gateway_id: nil,
+            connector_id: nil,
+            correlation_group: nil,
+            total_segments: 1,
+            level: 1,
+            deadline_s: @default_window_s,
+            closed_retention_s: @default_window_s,
+            created_at_ms: 0,
+            first_dispatched_at_ms: nil,
+            deadline_at_ms: nil,
+            expires_at_ms: 0,
+            submit_proven: false,
+            acceptance: nil,
+            delivery: nil,
+            segments: %{}
+
+  @type t :: %__MODULE__{
           version: pos_integer(),
           gateway_id: binary(),
           connector_id: binary(),
+          correlation_group: binary() | nil,
           total_segments: pos_integer(),
           level: 1 | 2 | 3,
           deadline_s: pos_integer(),
@@ -64,10 +94,11 @@ defmodule JasminEx.Dlr.Aggregate do
     deadline_s = Map.get(request, :deadline_s, @default_window_s)
     closed_retention_s = Map.get(request, :closed_retention_s, @default_window_s)
 
-    %{
+    %__MODULE__{
       version: @version,
       gateway_id: request.gateway_id,
       connector_id: request.connector_id,
+      correlation_group: Map.get(request, :correlation_group, request.connector_id),
       total_segments: total_segments,
       level: request.level,
       deadline_s: deadline_s,
@@ -81,6 +112,31 @@ defmodule JasminEx.Dlr.Aggregate do
       delivery: initial_stage(request.level in [2, 3]),
       segments: %{}
     }
+  end
+
+  @doc "Returns the distinct non-empty raw SMSC ids correlated to this aggregate."
+  @spec reverse_smsc_ids(t()) :: [binary()]
+  def reverse_smsc_ids(%__MODULE__{segments: segments}) do
+    segments
+    |> Map.values()
+    |> Enum.flat_map(&segment_smsc_ids/1)
+    |> Enum.uniq()
+  end
+
+  defp segment_smsc_ids(segment) do
+    submit_id =
+      case Map.get(segment, :submit) do
+        %{raw_smsc_id: id, uncorrelatable: false} when is_binary(id) and id != "" -> [id]
+        _other -> []
+      end
+
+    delivery_id =
+      case Map.get(segment, :delivery) do
+        %{raw_smsc_id: id} when is_binary(id) and id != "" -> [id]
+        _other -> []
+      end
+
+    submit_id ++ delivery_id
   end
 
   @spec acceptance_open?(t()) :: boolean()
@@ -209,11 +265,12 @@ defmodule JasminEx.Dlr.Aggregate do
   end
 
   @spec encode(t()) :: {:ok, binary()} | {:error, {:malformed_aggregate, atom()}}
-  def encode(%{version: @version} = aggregate) do
+  def encode(%__MODULE__{version: @version} = aggregate) do
     payload = %{
       "version" => @version,
       "gateway_id" => aggregate.gateway_id,
       "connector_id" => aggregate.connector_id,
+      "correlation_group" => aggregate.correlation_group || aggregate.connector_id,
       "total_segments" => aggregate.total_segments,
       "level" => aggregate.level,
       "deadline_s" => aggregate.deadline_s,
@@ -298,7 +355,7 @@ defmodule JasminEx.Dlr.Aggregate do
         existing -> merge_uncorrelatable(existing, input)
       end
 
-    put_in(aggregate.segments[index], %{segment | submit: submit})
+    %{aggregate | segments: Map.put(aggregate.segments, index, %{segment | submit: submit})}
   end
 
   defp build_submit_evidence(input) do
@@ -332,7 +389,7 @@ defmodule JasminEx.Dlr.Aggregate do
       received_at_ms: Map.fetch!(input, :received_at_ms)
     }
 
-    put_in(aggregate.segments[index], %{segment | delivery: delivery})
+    %{aggregate | segments: Map.put(aggregate.segments, index, %{segment | delivery: delivery})}
   end
 
   defp close_delivery(aggregate, status, reason, now_ms) do
@@ -415,10 +472,11 @@ defmodule JasminEx.Dlr.Aggregate do
          {:ok, delivery} <- decode_stage(map["delivery"]),
          {:ok, segments} <- decode_segments(map["segments"], total) do
       {:ok,
-       %{
+       %__MODULE__{
          version: @version,
          gateway_id: gateway_id,
          connector_id: connector_id,
+         correlation_group: Map.get(map, "correlation_group") || connector_id,
          total_segments: total,
          level: level,
          deadline_s: deadline_s,

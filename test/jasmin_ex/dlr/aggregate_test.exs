@@ -39,7 +39,7 @@ defmodule JasminEx.Dlr.AggregateTest do
       table: table
     } do
       request = request_fixture(%{total_segments: 3, deadline_s: 600, closed_retention_s: 300})
-      agg = Aggregate.new(request, 10_000)
+      assert %Aggregate{} = agg = Aggregate.new(request, 10_000)
 
       assert agg.gateway_id == "G1"
       assert agg.total_segments == 3

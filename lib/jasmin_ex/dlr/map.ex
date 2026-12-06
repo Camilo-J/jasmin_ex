@@ -1,6 +1,7 @@
 defmodule JasminEx.Dlr.Map do
   @moduledoc false
 
+  alias JasminEx.Dlr.ClosedRecord
   alias JasminEx.StateStore
 
   @request_kind "request"
@@ -84,6 +85,43 @@ defmodule JasminEx.Dlr.Map do
     end
   end
 
+  @doc """
+  Bounds an existing reverse key's expiry to `expires_at_ms` when it still
+  belongs to `gateway_id`, without modifying another message's mapping.
+  """
+  @spec expire_reverse(
+          StateStore.store(),
+          binary(),
+          binary(),
+          binary(),
+          integer(),
+          {module(), term()}
+        ) :: :ok | {:error | :ambiguous, term()}
+  def expire_reverse(store, correlation_group, raw_smsc_id, gateway_id, expires_at_ms, clock)
+      when is_binary(correlation_group) and is_binary(raw_smsc_id) and is_binary(gateway_id) and
+             is_integer(expires_at_ms) do
+    with {:ok, normalized} <- normalize_smsc_id(raw_smsc_id) do
+      key = reverse_key(correlation_group, normalized)
+
+      case fetch_typed(store, key, @reverse_kind, clock) do
+        {:ok, %{gateway_id: ^gateway_id} = record} ->
+          updated =
+            Map.merge(record, %{version: 1, kind: @reverse_kind, expires_at_ms: expires_at_ms})
+
+          persist_reverse(store, key, updated, clock)
+
+        {:ok, _other_owner} ->
+          :ok
+
+        :missing ->
+          :ok
+
+        {:error, _reason} = error ->
+          error
+      end
+    end
+  end
+
   @spec fetch_reverse(StateStore.store(), binary(), binary(), {module(), term()}) ::
           {:ok, map()} | :missing | {:error, term()}
   def fetch_reverse(store, correlation_group, raw_smsc_id, clock)
@@ -99,11 +137,24 @@ defmodule JasminEx.Dlr.Map do
         :ok
 
       {:error, :reverse_collision} = collision ->
+        holder_closed_or_collision(store, existing, clock, collision)
+    end
+  end
+
+  defp holder_closed_or_collision(store, existing, clock, collision) do
+    case ClosedRecord.fetch(store, existing.gateway_id, 2, clock) do
+      {:ok, %ClosedRecord{}} ->
+        :ok
+
+      :missing ->
         case fetch_request(store, existing.gateway_id, clock) do
           :missing -> :ok
           {:ok, _open} -> collision
           {:error, _reason} = error -> error
         end
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -118,19 +169,18 @@ defmodule JasminEx.Dlr.Map do
   end
 
   # An SMSC may reuse a message id within a correlation group. A new message
-  # takes the mapping over only from a closed message, whose request record is
-  # gone; an open holder keeps it and the new message cannot be correlated.
+  # takes the mapping over only from a closed message (closed delivery marker
+  # present or request record gone); an open holder keeps it and the new
+  # segment becomes uncorrelatable.
   defp reuse_or_compare(store, key, existing, record, clock) do
-    case compare_reverse(existing, record) do
+    case check_existing_reverse(store, existing, record, clock) do
       :ok ->
-        :ok
+        if compare_reverse(existing, record) == :ok,
+          do: :ok,
+          else: persist_reverse(store, key, record, clock)
 
-      {:error, :reverse_collision} = collision ->
-        case fetch_request(store, existing.gateway_id, clock) do
-          :missing -> persist_reverse(store, key, record, clock)
-          {:ok, _open} -> collision
-          {:error, _reason} = error -> error
-        end
+      other ->
+        other
     end
   end
 

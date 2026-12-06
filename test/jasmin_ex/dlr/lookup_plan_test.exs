@@ -1,7 +1,7 @@
 defmodule JasminEx.Dlr.LookupPlanTest do
   use ExUnit.Case, async: true
 
-  alias JasminEx.Dlr.{Aggregate, LookupPlan, Worker}
+  alias JasminEx.Dlr.{Aggregate, ClosedRecord, LookupPlan, Worker}
   alias JasminEx.Dlr.Map, as: DlrMap
 
   defmodule Clock do
@@ -78,12 +78,15 @@ defmodule JasminEx.Dlr.LookupPlanTest do
     plan_key = LookupPlan.key("event-submit")
     agg_key = Aggregate.key("G1")
     reverse_key = DlrMap.reverse_key("c1", "AB12")
+    closed_key = ClosedRecord.key("G1", 1)
 
     assert [
              {:put, ^plan_key},
              {:put, ^agg_key},
              {:put, ^reverse_key},
+             {:put, ^closed_key},
              {:publish, "event-submit"},
+             {:put, ^closed_key},
              {:put, ^plan_key},
              {:put, ^plan_key}
            ] = events
@@ -611,6 +614,206 @@ defmodule JasminEx.Dlr.LookupPlanTest do
              payload["segments"]
 
     assert :missing = DlrMap.fetch_request(store, "G1", clock)
+  end
+
+  test "closure writes pending closed record before publish, shrinks after confirm, and bounds reverse TTL" do
+    {:ok, agent} = Agent.start_link(fn -> %{entries: %{}, events: []} end)
+    store = {Store, agent}
+    clock = {Clock, 1_000}
+    test = self()
+
+    :ok =
+      DlrMap.register(
+        store,
+        request_fixture(%{level: 2, deadline_s: 600, closed_retention_s: 300, expiry_s: 4_500}),
+        clock
+      )
+
+    publisher = fn job ->
+      send(test, {:published, job})
+
+      # During publish, the closed record must already exist with pending_publish: true and frozen payload.
+      send(test, {:during_publish, ClosedRecord.fetch(store, "G1", 2, {Clock, 2_000})})
+      :ok
+    end
+
+    assert :ok =
+             LookupPlan.process_event(submit_event(),
+               store: store,
+               clock: clock,
+               publisher: publisher
+             )
+
+    assert :ok =
+             LookupPlan.process_event(
+               receipt_event(%{observed_at_ms: 2_000}),
+               store: store,
+               clock: {Clock, 2_000},
+               publisher: publisher
+             )
+
+    assert_receive {:during_publish,
+                    {:ok, %ClosedRecord{pending_publish: true, job: %{payload: frozen}}}}
+
+    assert_receive {:published, %{level: 2, payload: ^frozen}}
+
+    # After confirm, the closed record is shrunk and open request/aggregate are deleted.
+    assert {:ok,
+            %ClosedRecord{
+              pending_publish: false,
+              job: nil,
+              status: "DELIVERED",
+              closed_at_ms: 2_000,
+              expires_at_ms: 302_000
+            }} =
+             ClosedRecord.fetch(store, "G1", 2, {Clock, 2_000})
+
+    assert :missing = DlrMap.fetch_request(store, "G1", {Clock, 2_000})
+    assert :missing = Aggregate.fetch(store, "G1", {Clock, 2_000})
+
+    # Reverse key expires at closed_at + closed_retention_s (2_000 + 300_000 = 302_000).
+    assert {:ok, %{expires_at_ms: 302_000}} =
+             DlrMap.fetch_reverse(store, "c1", "00ab12", {Clock, 2_000})
+
+    assert :missing = DlrMap.fetch_reverse(store, "c1", "00ab12", {Clock, 302_000})
+  end
+
+  test "recovery republishes the frozen payload from a pending closed record and shrinks on confirm" do
+    {:ok, agent} = Agent.start_link(fn -> %{entries: %{}, events: []} end)
+    store = {Store, agent}
+    clock = {Clock, 1_000}
+    test = self()
+
+    :ok =
+      DlrMap.register(
+        store,
+        request_fixture(%{level: 2, deadline_s: 600, closed_retention_s: 300, expiry_s: 4_500}),
+        clock
+      )
+
+    assert :ok =
+             LookupPlan.process_event(submit_event(),
+               store: store,
+               clock: clock,
+               publisher: fn _ -> :ok end
+             )
+
+    # First delivery attempt fails during publish: closed record stays pending with frozen payload.
+    assert :retry =
+             LookupPlan.process_event(
+               receipt_event(%{observed_at_ms: 2_000}),
+               store: store,
+               clock: {Clock, 2_000},
+               publisher: fn _ -> {:error, :unroutable} end
+             )
+
+    assert {:ok, %ClosedRecord{pending_publish: true, job: frozen_job}} =
+             ClosedRecord.fetch(store, "G1", 2, {Clock, 2_000})
+
+    # Simulate losing the LookupPlan entry before retry so recovery must rely on ClosedRecord.
+    Store.delete(agent, LookupPlan.key("event-receipt"))
+
+    assert :ok =
+             LookupPlan.process_event(
+               receipt_event(%{observed_at_ms: 2_500}),
+               store: store,
+               clock: {Clock, 2_500},
+               publisher: fn job ->
+                 send(test, {:republished, job})
+                 :ok
+               end
+             )
+
+    assert_receive {:republished, ^frozen_job}
+
+    assert {:ok, %ClosedRecord{pending_publish: false, job: nil}} =
+             ClosedRecord.fetch(store, "G1", 2, {Clock, 2_500})
+  end
+
+  test "late receipt during retention window is logged and counted without callback or TTL extension" do
+    {:ok, agent} = Agent.start_link(fn -> %{entries: %{}, events: []} end)
+    store = {Store, agent}
+    clock = {Clock, 1_000}
+    test = self()
+    handler_id = {__MODULE__, :late_receipt, self()}
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:jasmin_ex, :dlr, :late_receipt],
+        fn _event, _measurements, metadata, pid -> send(pid, {:late, metadata}) end,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    :ok =
+      DlrMap.register(
+        store,
+        request_fixture(%{level: 2, deadline_s: 600, closed_retention_s: 300, expiry_s: 4_500}),
+        clock
+      )
+
+    publisher = fn job ->
+      send(test, {:published, job})
+      :ok
+    end
+
+    assert :ok =
+             LookupPlan.process_event(submit_event(),
+               store: store,
+               clock: clock,
+               publisher: publisher
+             )
+
+    assert :ok =
+             LookupPlan.process_event(
+               receipt_event(%{event_id: "dlr-1", observed_at_ms: 2_000}),
+               store: store,
+               clock: {Clock, 2_000},
+               publisher: publisher
+             )
+
+    assert_receive {:published, %{level: 2, payload: %{"status" => "DELIVERED"}}}
+
+    # Late conflicting receipt within the retention window (t = 50_000 < 302_000).
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok =
+                 LookupPlan.process_event(
+                   receipt_event(%{
+                     event_id: "dlr-late",
+                     status: "UNDELIV",
+                     observed_at_ms: 50_000
+                   }),
+                   store: store,
+                   clock: {Clock, 50_000},
+                   publisher: publisher
+                 )
+      end)
+
+    assert log =~ "DLR late receipt"
+    assert_receive {:late, %{connector_id: "c1", reason_class: :late_receipt}}
+    refute_receive {:published, _job}
+
+    # Marker and reverse key TTL must NOT have been extended.
+    assert {:ok, %{expires_at_ms: 302_000}} = ClosedRecord.fetch(store, "G1", 2, {Clock, 50_000})
+
+    assert {:ok, %{expires_at_ms: 302_000}} =
+             DlrMap.fetch_reverse(store, "c1", "00ab12", {Clock, 50_000})
+
+    # After the retention window expires, the receipt is treated as an orphan (reverse missing).
+    assert :retry =
+             LookupPlan.process_event(
+               receipt_event(%{
+                 event_id: "dlr-after-window",
+                 observed_at_ms: 305_000,
+                 deadline_ms: 400_000
+               }),
+               store: store,
+               clock: {Clock, 305_000},
+               publisher: publisher
+             )
   end
 
   test "worker accepts a context-bearing processor tuple" do
