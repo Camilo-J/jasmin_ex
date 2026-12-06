@@ -22,6 +22,7 @@ defmodule JasminEx.Dlr.ConfigTest do
 
     assert Config.windows(config, "unknown") == %{deadline_s: 600, closed_retention_s: 300}
     assert Config.lifetime_s(config, "unknown") == 900
+    assert Config.open_ttl_s(config, "unknown") == 4_500
   end
 
   test "an explicit connector value wins over the global value" do

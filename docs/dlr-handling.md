@@ -501,9 +501,21 @@ estimate has been measured for the proposed aggregate records yet.
   type, `x-overflow: reject-publish`, `x-dead-letter-strategy: at-least-once`,
   and one `x-message-ttl` per tier. At-least-once dead-lettering does not drop
   expired wake-ups but may duplicate them, which the state check already
-  tolerates. Queues are named `<queue_prefix>.deadline` (work) and
-  `<queue_prefix>.deadline.wait.{1h,10m,1m,10s}`, and the work queue is
-  declared first.
+  tolerates. Wait queues are named `<queue_prefix>.deadline.wait.{1h,10m,1m,10s}`
+  and dead-letter into the DLR exchange with routing key `dlr.deadline`, so
+  wake-ups are processed by the lookup worker instead of a separate
+  `<queue_prefix>.deadline` consumer. The lookup queue has a single active
+  consumer with prefetch 1, so receipts, submit responses, and wake-ups for a
+  message never run concurrently and aggregation needs no atomic StateStore
+  operation. FIFO order also keeps a receipt published before the deadline
+  ahead of the wake-up that expires after it.
+- Every aggregation mutation runs in the lookup worker and takes the message's
+  gateway id as input, so throughput can later be raised by partitioning the
+  lookup into several single-active-consumer queues routed by a hash of the
+  gateway id. Receipts only know `(correlation group, SMSC id)` before the
+  reverse lookup, so such a split needs a resolve step that republishes to the
+  message's partition; keeping aggregation behind a gateway-id boundary keeps
+  that change local. Partitioning is a follow-up, not part of #91.
 - Capacity is measured by an integration test against a real Redis using
   `MEMORY USAGE` for an open message, a segment, reverse keys, and a closed
   marker; the measured figures are documented here.

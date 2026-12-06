@@ -1348,6 +1348,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
             submit: fn _ -> {:unknown, :response_timeout} end,
             republish: republish_ok(agent),
             dlr_enabled: true,
+            dlr_clock: {__MODULE__.FixedClock, 42_000},
             dlr_publisher: dlr_publisher(agent, :ok)
           ]
         end)
@@ -1356,10 +1357,52 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       assert :ok = Fake.deliver(agent, payload)
       assert ConnectorWorker.inflight(worker) == nil
       events = Fake.events(agent)
-      refute Enum.any?(events, &match?({:dlr_publish, _, _}, &1))
+      refute Enum.any?(events, &match?({:dlr_publish, "dlr.submit_sm_resp", _}, &1))
+      assert {:dlr_publish, "dlr.submit_outcome", outcome_payload} = find(events, :dlr_publish)
+      decoded = :json.decode(outcome_payload)
+      assert decoded["gateway_id"] == "gw-unknown"
+      assert decoded["outcome"] == "unresolved"
+      assert decoded["reason"] == "response_timeout"
+      assert decoded["dispatched_at_ms"] == 42_000
       assert {:republish, {:quarantine, _env, _evidence}} = find(events, :republish)
       assert {:ok, record} = StateStoreJournal.read(store, "gw-unknown", 1)
       assert SettlementJournal.known_response(record) == :none
+      stop(worker, agent)
+    end
+
+    test "exhausted pre-write failure publishes a failed DLR submit_outcome", %{config: config} do
+      {store, _} = journal_store()
+
+      {worker, agent} =
+        start_bound(config, "alpha", fn agent ->
+          [
+            store: store,
+            submit: fn _ -> {:error, :disconnected} end,
+            republish: republish_ok(agent),
+            dlr_enabled: true,
+            dlr_clock: {__MODULE__.FixedClock, 42_000},
+            dlr_publisher: dlr_publisher(agent, :ok)
+          ]
+        end)
+
+      {_envelope, payload} =
+        valid_payload(%{
+          gateway_id: "gw-prewrite",
+          attempt: 3,
+          max_attempts: 3,
+          expires_at: @future
+        })
+
+      assert :ok = Fake.deliver(agent, payload)
+      assert ConnectorWorker.inflight(worker) == nil
+      events = Fake.events(agent)
+      refute Enum.any?(events, &match?({:dlr_publish, "dlr.submit_sm_resp", _}, &1))
+      assert {:dlr_publish, "dlr.submit_outcome", outcome_payload} = find(events, :dlr_publish)
+      decoded = :json.decode(outcome_payload)
+      assert decoded["gateway_id"] == "gw-prewrite"
+      assert decoded["outcome"] == "failed"
+      assert decoded["reason"] == "disconnected"
+      assert decoded["dispatched_at_ms"] == 42_000
       stop(worker, agent)
     end
 
@@ -1457,7 +1500,12 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
         assert settle_at < done_at
 
         if dlr_enabled do
-          assert {:dlr_publish, "dlr.submit_sm_resp", _} = find(events, :dlr_publish)
+          assert {:dlr_publish, "dlr.submit_sm_resp", published} = find(events, :dlr_publish)
+          published_map = :json.decode(published)
+          assert published_map["message_id"] == "bill-parent"
+          assert published_map["segment_index"] == 1
+          assert published_map["total_segments"] == 2
+          assert is_integer(published_map["dispatched_at_ms"])
           dlr_at = Enum.find_index(events, &match?({:dlr_publish, _, _}, &1))
           assert settle_at < dlr_at
           assert dlr_at < done_at

@@ -39,7 +39,8 @@ defmodule JasminEx.Dlr.Lookup do
         {:ok, base_plan(event, nil, reverse(event, request), nil)}
 
       {2, false} ->
-        {:terminal, :submit_failed_without_callback}
+        payload = Map.put(Payload.acceptance(request, event), "level", 2)
+        {:ok, base_plan(event, job(event, request, payload), nil, {:request, request.gateway_id})}
 
       {3, true} ->
         {:ok, base_plan(event, acceptance_job(event, request), reverse(event, request), nil)}

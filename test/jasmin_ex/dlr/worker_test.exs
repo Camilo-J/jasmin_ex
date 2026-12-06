@@ -161,14 +161,16 @@ defmodule JasminEx.Dlr.WorkerTest do
     {worker, agent} =
       start_worker(:lookup, fn payload, meta ->
         assert payload == "ok-body"
-        assert meta.routing_key == "dlr.submit_sm_resp"
+        assert meta.routing_key in ["dlr.submit_sm_resp", "dlr.submit_outcome"]
         :ok
       end)
 
     send_deliver(worker, "dlr.submit_sm_resp", 5)
+    send_deliver(worker, "dlr.submit_outcome", 6)
     events = Fake.events(agent)
     assert {:qos, 1, [prefetch_count: 1]} = find(events, :qos)
-    assert {:ack, 1, 5} = find(events, :ack)
+    assert {:ack, 1, 5} in events
+    assert {:ack, 1, 6} in events
     stop(worker, agent)
   end
 

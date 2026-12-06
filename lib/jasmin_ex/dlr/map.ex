@@ -7,6 +7,7 @@ defmodule JasminEx.Dlr.Map do
   @reverse_kind "reverse"
   @source "httpapi"
   @default_expiry_s 86_400
+  @default_window_s 3_600
 
   @spec request_key(binary()) :: binary()
   def request_key(gateway_id) when is_binary(gateway_id) do
@@ -65,12 +66,44 @@ defmodule JasminEx.Dlr.Map do
     end
   end
 
+  @doc """
+  Read-only check for whether writing `attrs` as a reverse mapping would
+  collide with a different open message or segment.
+  """
+  @spec check_reverse_collision(StateStore.store(), map(), {module(), term()}) ::
+          :ok | {:error, term()}
+  def check_reverse_collision(store, attrs, clock) when is_map(attrs) do
+    with {:ok, record} <- build_reverse(attrs, now_ms(clock)) do
+      key = reverse_key(record.correlation_group, record.normalized_smsc_id)
+
+      case fetch_typed(store, key, @reverse_kind, clock) do
+        :missing -> :ok
+        {:ok, existing} -> check_existing_reverse(store, existing, record, clock)
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
   @spec fetch_reverse(StateStore.store(), binary(), binary(), {module(), term()}) ::
           {:ok, map()} | :missing | {:error, term()}
   def fetch_reverse(store, correlation_group, raw_smsc_id, clock)
       when is_binary(correlation_group) and is_binary(raw_smsc_id) do
     with {:ok, normalized} <- normalize_smsc_id(raw_smsc_id) do
       fetch_typed(store, reverse_key(correlation_group, normalized), @reverse_kind, clock)
+    end
+  end
+
+  defp check_existing_reverse(store, existing, record, clock) do
+    case compare_reverse(existing, record) do
+      :ok ->
+        :ok
+
+      {:error, :reverse_collision} = collision ->
+        case fetch_request(store, existing.gateway_id, clock) do
+          :missing -> :ok
+          {:ok, _open} -> collision
+          {:error, _reason} = error -> error
+        end
     end
   end
 
@@ -125,7 +158,9 @@ defmodule JasminEx.Dlr.Map do
   end
 
   defp compare_reverse(existing, record) do
-    if existing.gateway_id == record.gateway_id and existing.source == record.source do
+    if existing.gateway_id == record.gateway_id and
+         existing.segment_index == record.segment_index and
+         existing.source == record.source do
       :ok
     else
       {:error, :reverse_collision}
@@ -157,6 +192,10 @@ defmodule JasminEx.Dlr.Map do
          {:ok, url} <- required_binary(attrs, :url),
          {:ok, level} <- required_level(attrs),
          {:ok, method} <- required_method(attrs),
+         {:ok, total_segments} <- positive_int_or_default(attrs, :total_segments, 1),
+         {:ok, deadline_s} <- positive_int_or_default(attrs, :deadline_s, @default_window_s),
+         {:ok, closed_retention_s} <-
+           positive_int_or_default(attrs, :closed_retention_s, @default_window_s),
          {:ok, expiry_s} <- expiry_s(attrs) do
       {:ok,
        %{
@@ -169,6 +208,9 @@ defmodule JasminEx.Dlr.Map do
          url: url,
          level: level,
          method: method,
+         total_segments: total_segments,
+         deadline_s: deadline_s,
+         closed_retention_s: closed_retention_s,
          expiry_s: expiry_s,
          created_at_ms: now_ms,
          expires_at_ms: now_ms + expiry_s * 1000
@@ -181,6 +223,7 @@ defmodule JasminEx.Dlr.Map do
          {:ok, correlation_group} <- correlation_group(attrs, connector_id),
          {:ok, raw_smsc_id} <- required_binary(attrs, :raw_smsc_id),
          {:ok, gateway_id} <- required_binary(attrs, :gateway_id),
+         {:ok, segment_index} <- positive_int_or_default(attrs, :segment_index, 1),
          {:ok, normalized} <- normalize_smsc_id(raw_smsc_id),
          {:ok, expiry_s} <- expiry_s(attrs) do
       {:ok,
@@ -192,6 +235,7 @@ defmodule JasminEx.Dlr.Map do
          raw_smsc_id: raw_smsc_id,
          normalized_smsc_id: normalized,
          gateway_id: gateway_id,
+         segment_index: segment_index,
          source: @source,
          created_at_ms: now_ms,
          expires_at_ms: now_ms + expiry_s * 1000
@@ -241,6 +285,10 @@ defmodule JasminEx.Dlr.Map do
          url when is_binary(url) <- map["url"],
          level when level in [1, 2, 3] <- map["level"],
          method when method in ["GET", "POST"] <- map["method"],
+         {:ok, total_segments} <- stored_positive_int(map, "total_segments", 1),
+         {:ok, deadline_s} <- stored_positive_int(map, "deadline_s", @default_window_s),
+         {:ok, closed_retention_s} <-
+           stored_positive_int(map, "closed_retention_s", @default_window_s),
          expiry_s when is_integer(expiry_s) and expiry_s > 0 <- map["expiry_s"],
          created_at_ms when is_integer(created_at_ms) <- map["created_at_ms"],
          expires_at_ms when is_integer(expires_at_ms) <- map["expires_at_ms"] do
@@ -253,6 +301,9 @@ defmodule JasminEx.Dlr.Map do
          url: url,
          level: level,
          method: method,
+         total_segments: total_segments,
+         deadline_s: deadline_s,
+         closed_retention_s: closed_retention_s,
          expiry_s: expiry_s,
          created_at_ms: created_at_ms,
          expires_at_ms: expires_at_ms
@@ -268,6 +319,7 @@ defmodule JasminEx.Dlr.Map do
          raw_smsc_id when is_binary(raw_smsc_id) <- map["raw_smsc_id"],
          normalized when is_binary(normalized) <- map["normalized_smsc_id"],
          gateway_id when is_binary(gateway_id) <- map["gateway_id"],
+         {:ok, segment_index} <- stored_positive_int(map, "segment_index", 1),
          created_at_ms when is_integer(created_at_ms) <- map["created_at_ms"],
          expires_at_ms when is_integer(expires_at_ms) <- map["expires_at_ms"] do
       {:ok,
@@ -277,12 +329,27 @@ defmodule JasminEx.Dlr.Map do
          raw_smsc_id: raw_smsc_id,
          normalized_smsc_id: normalized,
          gateway_id: gateway_id,
+         segment_index: segment_index,
          source: @source,
          created_at_ms: created_at_ms,
          expires_at_ms: expires_at_ms
        }}
     else
       _ -> {:error, {:malformed_map, :invalid_state}}
+    end
+  end
+
+  defp positive_int_or_default(attrs, key, default) do
+    case Map.get(attrs, key, default) do
+      value when is_integer(value) and value > 0 -> {:ok, value}
+      _invalid -> {:error, {:malformed_map, :invalid_state}}
+    end
+  end
+
+  defp stored_positive_int(map, key, default) do
+    case Map.get(map, key, default) do
+      value when is_integer(value) and value > 0 -> {:ok, value}
+      _invalid -> :error
     end
   end
 

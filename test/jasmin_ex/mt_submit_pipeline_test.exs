@@ -706,7 +706,10 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert record.level == 1
       assert record.method == "POST"
       assert record.connector_id == "smpp-t"
-      assert record.expiry_s == 7_200
+      assert record.total_segments == 1
+      assert record.deadline_s == 3_600
+      assert record.closed_retention_s == 3_600
+      assert record.expiry_s == 10_800
       assert [%Envelope{gateway_id: "mid-map"}] = FakeQueue.envelopes(queue)
       assert Routing.snapshot(router).reservations["mid-map"].state == :open
     end
@@ -836,7 +839,9 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
       assert {:ok, "mid-ttl"} = MtSubmitPipeline.submit(valid_input(), opts)
       assert {:ok, record} = DlrMap.fetch_request(store, "mid-ttl", {DlrClock, 1_000})
-      assert record.expiry_s == 900
+      assert record.deadline_s == 600
+      assert record.closed_retention_s == 300
+      assert record.expiry_s == 4_500
       assert record.correlation_group == "smsc-x"
     end
 

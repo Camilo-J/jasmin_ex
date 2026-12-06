@@ -241,22 +241,37 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp persist_dispatching(_state, _envelope), do: {:error, :unavailable}
 
   defp persist_known_response(state, envelope, attrs) do
-    known = %{
+    ttl = state.dlr_outcome_ttl_ms || SettlementJournal.outcome_retention_ms(7_200)
+
+    with {:ok, record} <-
+           StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt),
+         {:ok, recorded} <-
+           SettlementJournal.record_known_response(
+             record,
+             known_attrs(state, envelope, attrs, record.dispatched_at_ms)
+           ),
+         :ok <- StateStoreJournal.write(state.store, recorded, ttl) do
+      {:ok, recorded.known_response}
+    end
+  end
+
+  defp known_attrs(state, envelope, attrs, dispatched_at_ms) do
+    base = %{
       gateway_id: envelope.gateway_id,
       connector_id: envelope.connector_id,
       attempt: envelope.attempt,
       smsc_id: Map.get(attrs, :smsc_id),
       status: Map.fetch!(attrs, :status),
-      observed_at_ms: observed_at_ms(state)
+      observed_at_ms: observed_at_ms(state),
+      dispatched_at_ms: dispatched_at_ms
     }
 
-    ttl = state.dlr_outcome_ttl_ms || SettlementJournal.outcome_retention_ms(7_200)
+    case envelope.segment do
+      %{bill_id: bill_id, index: index, count: count} ->
+        Map.merge(base, %{message_id: bill_id, segment_index: index, total_segments: count})
 
-    with {:ok, record} <-
-           StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt),
-         {:ok, recorded} <- SettlementJournal.record_known_response(record, known),
-         :ok <- StateStoreJournal.write(state.store, recorded, ttl) do
-      {:ok, recorded.known_response}
+      _single ->
+        base
     end
   end
 
@@ -378,10 +393,18 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
          settle_after?
        )
        when is_function(republish, 1) do
-    with :ok <- persist_outcome(state, envelope, journal_state, evidence),
+    with {:ok, dispatched_at_ms} <- persist_outcome(state, envelope, journal_state, evidence),
          :ok <- maybe_settle_after(state, envelope, evidence, settle_after?),
          {:ok, action} <- fun.(envelope, evidence),
-         :ok <- republish.(action) do
+         :ok <- republish.(action),
+         :ok <-
+           maybe_publish_quarantine_dlr(
+             state,
+             envelope,
+             evidence,
+             dispatched_at_ms,
+             settle_after?
+           ) do
       emit_action(state, action, envelope)
       finish(state, :ack, meta, envelope)
     else
@@ -391,6 +414,63 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp confirm_action(state, _envelope, _meta, _journal_state, _evidence, _fun, _settle_after?),
     do: state
+
+  defp maybe_publish_quarantine_dlr(_state, _envelope, _evidence, _dispatched_at_ms, false),
+    do: :ok
+
+  defp maybe_publish_quarantine_dlr(
+         %{dlr_enabled: true, dlr_publisher: fun} = state,
+         envelope,
+         evidence,
+         dispatched_at_ms,
+         true
+       )
+       when is_function(fun, 2) do
+    outcome =
+      case quarantine_outcome(envelope, evidence) do
+        :rejected -> "failed"
+        :uncertain -> "unresolved"
+      end
+
+    {gateway_id, segment_index, total_segments} = dlr_segment_identity(envelope)
+
+    payload =
+      %{
+        "gateway_id" => gateway_id,
+        "connector_id" => envelope.connector_id,
+        "attempt" => envelope.attempt,
+        "segment_index" => segment_index,
+        "total_segments" => total_segments,
+        "outcome" => outcome,
+        "reason" => Atom.to_string(evidence.reason),
+        "observed_at_ms" => observed_at_ms(state)
+      }
+      |> maybe_put_field("dispatched_at_ms", dispatched_at_ms)
+      |> :json.encode()
+      |> IO.iodata_to_binary()
+
+    fun.("dlr.submit_outcome", payload)
+  end
+
+  defp maybe_publish_quarantine_dlr(
+         %{dlr_enabled: true},
+         _envelope,
+         _evidence,
+         _dispatched_at_ms,
+         true
+       ),
+       do: {:error, :dlr_unavailable}
+
+  defp maybe_publish_quarantine_dlr(_state, _envelope, _evidence, _dispatched_at_ms, true),
+    do: :ok
+
+  defp dlr_segment_identity(%{segment: %{bill_id: bill_id, index: index, count: count}}),
+    do: {bill_id, index, count}
+
+  defp dlr_segment_identity(%{gateway_id: gateway_id}), do: {gateway_id, 1, 1}
+
+  defp maybe_put_field(map, _key, nil), do: map
+  defp maybe_put_field(map, key, value), do: Map.put(map, key, value)
 
   defp maybe_settle_after(_state, _envelope, _evidence, false), do: :ok
 
@@ -469,8 +549,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp persist_outcome(%{store: store, config: config}, envelope, journal_state, evidence) do
     with {:ok, record} <- StateStoreJournal.read(store, envelope.gateway_id, envelope.attempt),
-         {:ok, recorded} <- keep_or_record(record, {journal_state, evidence}) do
-      StateStoreJournal.write(store, recorded, config.default_expiry_ms)
+         {:ok, recorded} <- keep_or_record(record, {journal_state, evidence}),
+         :ok <- StateStoreJournal.write(store, recorded, config.default_expiry_ms) do
+      {:ok, record.dispatched_at_ms}
     end
   end
 

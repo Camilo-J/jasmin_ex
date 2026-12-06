@@ -88,22 +88,47 @@ defmodule JasminEx.Messaging.SettlementJournal do
          {:ok, attempt} <- required_attempt(known),
          {:ok, observed_at_ms} <- required_timestamp(known),
          {:ok, status} <- known_status(field(known, :status)),
-         {:ok, smsc_id} <- optional_smsc_id(field(known, :smsc_id)) do
-      {:ok,
-       %{
-         "version" => 1,
-         "gateway_id" => gateway_id,
-         "connector_id" => connector_id,
-         "attempt" => attempt,
-         "smsc_id" => smsc_id,
-         "status" => status,
-         "observed_at_ms" => observed_at_ms,
-         "event_id" => event_id(connector_id, gateway_id, attempt)
-       }}
+         {:ok, smsc_id} <- optional_smsc_id(field(known, :smsc_id)),
+         {:ok, message_id} <- optional_binary(field(known, :message_id)),
+         {:ok, segment_index} <- optional_pos_int(field(known, :segment_index)),
+         {:ok, total_segments} <- optional_pos_int(field(known, :total_segments)),
+         {:ok, dispatched_at_ms} <- optional_non_neg_int(field(known, :dispatched_at_ms)) do
+      base =
+        %{
+          "version" => 1,
+          "gateway_id" => gateway_id,
+          "connector_id" => connector_id,
+          "attempt" => attempt,
+          "smsc_id" => smsc_id,
+          "status" => status,
+          "observed_at_ms" => observed_at_ms,
+          "event_id" => event_id(connector_id, gateway_id, attempt)
+        }
+        |> maybe_put_known("message_id", message_id)
+        |> maybe_put_known("segment_index", segment_index)
+        |> maybe_put_known("total_segments", total_segments)
+        |> maybe_put_known("dispatched_at_ms", dispatched_at_ms)
+
+      {:ok, base}
     else
       _ -> {:error, :invalid_known_response}
     end
   end
+
+  defp maybe_put_known(map, _key, nil), do: map
+  defp maybe_put_known(map, key, value), do: Map.put(map, key, value)
+
+  defp optional_binary(nil), do: {:ok, nil}
+  defp optional_binary(value) when is_binary(value) and value != "", do: {:ok, value}
+  defp optional_binary(_value), do: :error
+
+  defp optional_pos_int(nil), do: {:ok, nil}
+  defp optional_pos_int(value) when is_integer(value) and value > 0, do: {:ok, value}
+  defp optional_pos_int(_value), do: :error
+
+  defp optional_non_neg_int(nil), do: {:ok, nil}
+  defp optional_non_neg_int(value) when is_integer(value) and value >= 0, do: {:ok, value}
+  defp optional_non_neg_int(_value), do: :error
 
   defp field(known, key), do: known[key] || known[Atom.to_string(key)]
 

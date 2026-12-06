@@ -10,6 +10,20 @@ defmodule JasminEx.Dlr.Event do
     "#{connector_id}:#{gateway_id}:#{attempt}:submit_sm_resp"
   end
 
+  @spec submit_event_id(binary(), binary(), pos_integer(), pos_integer()) :: binary()
+  def submit_event_id(connector_id, gateway_id, segment_index, attempt)
+      when is_binary(connector_id) and is_binary(gateway_id) and is_integer(segment_index) and
+             is_integer(attempt) do
+    "#{connector_id}:#{gateway_id}:#{segment_index}:#{attempt}:submit_sm_resp"
+  end
+
+  @spec submit_outcome_event_id(binary(), binary(), pos_integer(), pos_integer()) :: binary()
+  def submit_outcome_event_id(connector_id, gateway_id, segment_index, attempt)
+      when is_binary(connector_id) and is_binary(gateway_id) and is_integer(segment_index) and
+             is_integer(attempt) do
+    "#{connector_id}:#{gateway_id}:#{segment_index}:#{attempt}:submit_outcome"
+  end
+
   @spec receipt_event_id(binary(), Receipt.t()) :: binary()
   def receipt_event_id(connector_id, %Receipt{} = receipt) when is_binary(connector_id) do
     material =
@@ -33,6 +47,7 @@ defmodule JasminEx.Dlr.Event do
 
   @spec encode(map()) :: {:ok, binary()} | {:error, atom()}
   def encode(%{kind: :submit_sm_resp} = event), do: encode_submit(event)
+  def encode(%{kind: :submit_outcome} = event), do: encode_submit_outcome(event)
   def encode(%{kind: :deliver_sm} = event), do: encode_receipt(event)
   def encode(_event), do: {:error, :unknown_kind}
 
@@ -51,22 +66,67 @@ defmodule JasminEx.Dlr.Event do
     with {:ok, gateway_id} <- required(event, :gateway_id),
          {:ok, connector_id} <- required(event, :connector_id),
          {:ok, attempt} <- required_attempt(event),
+         {:ok, segment_index} <- optional_pos_int(event, :segment_index, 1),
+         {:ok, total_segments} <- optional_pos_int(event, :total_segments, 1),
+         {:ok, dispatched_at_ms} <- optional_non_neg_int(event, :dispatched_at_ms),
          {:ok, status} <- required(event, :status),
          {:ok, observed_at_ms} <- required_int(event, :observed_at_ms),
          {:ok, deadline_ms} <- required_int(event, :deadline_ms) do
+      event_id =
+        if total_segments > 1 or segment_index > 1 do
+          submit_event_id(connector_id, gateway_id, segment_index, attempt)
+        else
+          submit_event_id(connector_id, gateway_id, attempt)
+        end
+
       payload =
         %{
           "version" => 1,
           "kind" => "submit_sm_resp",
-          "event_id" => submit_event_id(connector_id, gateway_id, attempt),
+          "event_id" => event_id,
           "gateway_id" => gateway_id,
           "connector_id" => connector_id,
           "attempt" => attempt,
+          "segment_index" => segment_index,
+          "total_segments" => total_segments,
           "status" => status,
           "observed_at_ms" => observed_at_ms,
           "deadline_ms" => deadline_ms
         }
         |> maybe_put("raw_smsc_id", Map.get(event, :raw_smsc_id))
+        |> maybe_put("dispatched_at_ms", dispatched_at_ms)
+
+      {:ok, json(payload)}
+    end
+  end
+
+  defp encode_submit_outcome(event) do
+    with {:ok, gateway_id} <- required(event, :gateway_id),
+         {:ok, connector_id} <- required(event, :connector_id),
+         {:ok, attempt} <- required_attempt(event),
+         {:ok, segment_index} <- optional_pos_int(event, :segment_index, 1),
+         {:ok, total_segments} <- optional_pos_int(event, :total_segments, 1),
+         {:ok, outcome} <- encode_outcome(Map.get(event, :outcome)),
+         {:ok, reason} <- required(event, :reason),
+         {:ok, dispatched_at_ms} <- optional_non_neg_int(event, :dispatched_at_ms),
+         {:ok, observed_at_ms} <- required_int(event, :observed_at_ms),
+         {:ok, deadline_ms} <- required_int(event, :deadline_ms) do
+      payload =
+        %{
+          "version" => 1,
+          "kind" => "submit_outcome",
+          "event_id" => submit_outcome_event_id(connector_id, gateway_id, segment_index, attempt),
+          "gateway_id" => gateway_id,
+          "connector_id" => connector_id,
+          "attempt" => attempt,
+          "segment_index" => segment_index,
+          "total_segments" => total_segments,
+          "outcome" => outcome,
+          "reason" => reason,
+          "observed_at_ms" => observed_at_ms,
+          "deadline_ms" => deadline_ms
+        }
+        |> maybe_put("dispatched_at_ms", dispatched_at_ms)
 
       {:ok, json(payload)}
     end
@@ -107,6 +167,9 @@ defmodule JasminEx.Dlr.Event do
          {:ok, gateway_id} <- required(map, "gateway_id"),
          {:ok, connector_id} <- required(map, "connector_id"),
          {:ok, attempt} <- required_attempt(map),
+         {:ok, segment_index} <- optional_pos_int(map, "segment_index", 1),
+         {:ok, total_segments} <- optional_pos_int(map, "total_segments", 1),
+         {:ok, dispatched_at_ms} <- optional_non_neg_int(map, "dispatched_at_ms"),
          {:ok, status} <- required(map, "status"),
          {:ok, observed_at_ms} <- required_int(map, "observed_at_ms"),
          {:ok, deadline_ms} <- required_int(map, "deadline_ms") do
@@ -117,8 +180,41 @@ defmodule JasminEx.Dlr.Event do
          gateway_id: gateway_id,
          connector_id: connector_id,
          attempt: attempt,
+         segment_index: segment_index,
+         total_segments: total_segments,
+         dispatched_at_ms: dispatched_at_ms,
          status: status,
          raw_smsc_id: map["raw_smsc_id"],
+         observed_at_ms: observed_at_ms,
+         deadline_ms: deadline_ms
+       }}
+    end
+  end
+
+  defp decode_kind("submit_outcome", map) do
+    with {:ok, event_id} <- required(map, "event_id"),
+         {:ok, gateway_id} <- required(map, "gateway_id"),
+         {:ok, connector_id} <- required(map, "connector_id"),
+         {:ok, attempt} <- required_attempt(map),
+         {:ok, segment_index} <- optional_pos_int(map, "segment_index", 1),
+         {:ok, total_segments} <- optional_pos_int(map, "total_segments", 1),
+         {:ok, outcome} <- decode_outcome(map["outcome"]),
+         {:ok, reason} <- required(map, "reason"),
+         {:ok, dispatched_at_ms} <- optional_non_neg_int(map, "dispatched_at_ms"),
+         {:ok, observed_at_ms} <- required_int(map, "observed_at_ms"),
+         {:ok, deadline_ms} <- required_int(map, "deadline_ms") do
+      {:ok,
+       %{
+         kind: :submit_outcome,
+         event_id: event_id,
+         gateway_id: gateway_id,
+         connector_id: connector_id,
+         attempt: attempt,
+         segment_index: segment_index,
+         total_segments: total_segments,
+         outcome: outcome,
+         reason: reason,
+         dispatched_at_ms: dispatched_at_ms,
          observed_at_ms: observed_at_ms,
          deadline_ms: deadline_ms
        }}
@@ -194,6 +290,32 @@ defmodule JasminEx.Dlr.Event do
       _other -> {:error, :invalid_event}
     end
   end
+
+  defp optional_pos_int(map, key, default) do
+    case Map.get(map, key) do
+      nil -> {:ok, default}
+      value when is_integer(value) and value > 0 -> {:ok, value}
+      _other -> {:error, :invalid_event}
+    end
+  end
+
+  defp optional_non_neg_int(map, key) do
+    case Map.get(map, key) do
+      nil -> {:ok, nil}
+      value when is_integer(value) and value >= 0 -> {:ok, value}
+      _other -> {:error, :invalid_event}
+    end
+  end
+
+  defp encode_outcome(:failed), do: {:ok, "failed"}
+  defp encode_outcome("failed"), do: {:ok, "failed"}
+  defp encode_outcome(:unresolved), do: {:ok, "unresolved"}
+  defp encode_outcome("unresolved"), do: {:ok, "unresolved"}
+  defp encode_outcome(_other), do: {:error, :invalid_event}
+
+  defp decode_outcome("failed"), do: {:ok, :failed}
+  defp decode_outcome("unresolved"), do: {:ok, :unresolved}
+  defp decode_outcome(_other), do: {:error, :invalid_event}
 
   defp optional_text(%{"text" => text}) when is_binary(text), do: {:ok, text}
   defp optional_text(_map), do: {:ok, ""}
