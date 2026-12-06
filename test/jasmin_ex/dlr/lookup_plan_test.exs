@@ -1,7 +1,7 @@
 defmodule JasminEx.Dlr.LookupPlanTest do
   use ExUnit.Case, async: true
 
-  alias JasminEx.Dlr.{LookupPlan, Worker}
+  alias JasminEx.Dlr.{Aggregate, LookupPlan, Worker}
   alias JasminEx.Dlr.Map, as: DlrMap
 
   defmodule Clock do
@@ -76,10 +76,12 @@ defmodule JasminEx.Dlr.LookupPlanTest do
 
     events = Store.events(agent)
     plan_key = LookupPlan.key("event-submit")
+    agg_key = Aggregate.key("G1")
     reverse_key = DlrMap.reverse_key("c1", "AB12")
 
     assert [
              {:put, ^plan_key},
+             {:put, ^agg_key},
              {:put, ^reverse_key},
              {:publish, "event-submit"},
              {:put, ^plan_key},
@@ -232,6 +234,140 @@ defmodule JasminEx.Dlr.LookupPlanTest do
 
     assert :missing = Store.fetch(agent, LookupPlan.key("event-submit"))
     assert Store.events(agent) == []
+  end
+
+  test "multipart level 1 aggregates all segments behind gateway_id before closing acceptance" do
+    {:ok, agent} = Agent.start_link(fn -> %{entries: %{}, events: []} end)
+    store = {Store, agent}
+    clock = {Clock, 1_000}
+    test = self()
+
+    :ok =
+      DlrMap.register(
+        store,
+        request_fixture(%{level: 1, total_segments: 3, deadline_s: 600, closed_retention_s: 300}),
+        clock
+      )
+
+    publisher = fn job ->
+      send(test, {:published, job})
+      :ok
+    end
+
+    context = [store: store, clock: clock, publisher: publisher]
+
+    assert :ok =
+             LookupPlan.process_event(
+               Map.merge(submit_event(), %{
+                 event_id: "ev-1",
+                 segment_index: 1,
+                 total_segments: 3,
+                 raw_smsc_id: "s1",
+                 dispatched_at_ms: 900
+               }),
+               context
+             )
+
+    refute_receive {:published, _job}
+
+    assert :ok =
+             LookupPlan.process_event(
+               %{
+                 kind: :submit_outcome,
+                 event_id: "ev-2",
+                 gateway_id: "G1",
+                 connector_id: "c1",
+                 attempt: 1,
+                 segment_index: 2,
+                 total_segments: 3,
+                 outcome: :unresolved,
+                 reason: "response_timeout",
+                 dispatched_at_ms: 950,
+                 observed_at_ms: 1_000,
+                 deadline_ms: 80_000
+               },
+               context
+             )
+
+    refute_receive {:published, _job}
+
+    assert :ok =
+             LookupPlan.process_event(
+               Map.merge(submit_event(), %{
+                 event_id: "ev-3",
+                 segment_index: 3,
+                 total_segments: 3,
+                 raw_smsc_id: "s3",
+                 dispatched_at_ms: 980
+               }),
+               context
+             )
+
+    assert_receive {:published, job}
+    assert job.level == 1
+    assert job.payload["status"] == "UNRESOLVED"
+    assert job.payload["connector"] == "c1"
+    assert job.payload["total_segments"] == 3
+
+    assert job.payload["segments"] == [
+             %{"index" => 1, "id_smsc" => "s1", "message_status" => "ESME_ROK"},
+             %{"index" => 2},
+             %{"index" => 3, "id_smsc" => "s3", "message_status" => "ESME_ROK"}
+           ]
+
+    assert :missing = DlrMap.fetch_request(store, "G1", clock)
+  end
+
+  test "multipart level 3 closes acceptance once submitted while keeping open state for delivery" do
+    {:ok, agent} = Agent.start_link(fn -> %{entries: %{}, events: []} end)
+    store = {Store, agent}
+    clock = {Clock, 1_000}
+    test = self()
+
+    :ok =
+      DlrMap.register(
+        store,
+        request_fixture(%{level: 3, total_segments: 2, deadline_s: 600, closed_retention_s: 300}),
+        clock
+      )
+
+    publisher = fn job ->
+      send(test, {:published, job})
+      :ok
+    end
+
+    context = [store: store, clock: clock, publisher: publisher]
+
+    assert :ok =
+             LookupPlan.process_event(
+               Map.merge(submit_event(), %{
+                 event_id: "ev-1",
+                 segment_index: 1,
+                 total_segments: 2,
+                 raw_smsc_id: "s1",
+                 dispatched_at_ms: 900
+               }),
+               context
+             )
+
+    refute_receive {:published, _job}
+
+    assert :ok =
+             LookupPlan.process_event(
+               Map.merge(submit_event(), %{
+                 event_id: "ev-2",
+                 segment_index: 2,
+                 total_segments: 2,
+                 raw_smsc_id: "s2",
+                 dispatched_at_ms: 950
+               }),
+               context
+             )
+
+    assert_receive {:published, %{level: 1, payload: %{"status" => "ACCEPTED"}}}
+    assert {:ok, _request} = DlrMap.fetch_request(store, "G1", clock)
+    assert {:ok, %{segment_index: 1}} = DlrMap.fetch_reverse(store, "c1", "s1", clock)
+    assert {:ok, %{segment_index: 2}} = DlrMap.fetch_reverse(store, "c1", "s2", clock)
   end
 
   test "worker accepts a context-bearing processor tuple" do

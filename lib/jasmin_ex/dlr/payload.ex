@@ -29,6 +29,21 @@ defmodule JasminEx.Dlr.Payload do
   def classify(status) when status in @failure_statuses, do: :failed
   def classify(_status), do: :intermediate
 
+  @doc "Submission acceptance (level 1) payload for an open/closed aggregate."
+  @spec acceptance_from_aggregate(map(), String.t()) :: map()
+  def acceptance_from_aggregate(aggregate, status) when is_map(aggregate) and is_binary(status) do
+    segments =
+      for index <- 1..aggregate.total_segments do
+        submit = get_in(aggregate.segments, [index, :submit]) || %{}
+
+        %{"index" => index}
+        |> put_evidence("id_smsc", Map.get(submit, :raw_smsc_id))
+        |> put_evidence("message_status", Map.get(submit, :status))
+      end
+
+    aggregate_root(aggregate, 1, status, segments)
+  end
+
   @doc "Submission acceptance (level 1) payload for a single-segment message."
   @spec acceptance(map(), map()) :: map()
   def acceptance(request, event) do
@@ -55,6 +70,26 @@ defmodule JasminEx.Dlr.Payload do
 
     root(request, 2, status, [segment])
   end
+
+  defp aggregate_root(aggregate, level, status, segments) do
+    %{
+      "schema_version" => @schema_version,
+      "id" => aggregate.gateway_id,
+      "level" => level,
+      "status" => status,
+      "status_origin" => "gateway",
+      "total_segments" => aggregate.total_segments,
+      "segments" => segments
+    }
+    |> maybe_put_connector(aggregate)
+  end
+
+  defp maybe_put_connector(payload, %{submit_proven: true, connector_id: connector_id})
+       when is_binary(connector_id) and connector_id != "" do
+    Map.put(payload, "connector", connector_id)
+  end
+
+  defp maybe_put_connector(payload, _aggregate), do: payload
 
   defp root(request, level, status, segments) do
     %{

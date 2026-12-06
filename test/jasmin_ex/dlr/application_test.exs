@@ -229,6 +229,31 @@ defmodule JasminEx.Dlr.ApplicationTest do
     assert_receive {:published, "dlr.submit_sm_resp", payload}
     assert {:ok, event} = Event.decode(payload)
     assert event.deadline_ms == 1_000 + (120 + 300) * 1_000
+
+    outcome =
+      IO.iodata_to_binary(
+        :json.encode(%{
+          "gateway_id" => "g1",
+          "connector_id" => "c1",
+          "attempt" => 1,
+          "segment_index" => 2,
+          "total_segments" => 3,
+          "outcome" => "unresolved",
+          "reason" => "response_timeout",
+          "dispatched_at_ms" => 900,
+          "observed_at_ms" => 1_000
+        })
+      )
+
+    assert :ok = configured[:dlr_known_publisher].("dlr.submit_outcome", outcome)
+    assert_receive {:published, "dlr.submit_outcome", outcome_payload}
+    assert {:ok, outcome_event} = Event.decode(outcome_payload)
+    assert outcome_event.kind == :submit_outcome
+    assert outcome_event.gateway_id == "g1"
+    assert outcome_event.segment_index == 2
+    assert outcome_event.total_segments == 3
+    assert outcome_event.outcome == :unresolved
+    assert outcome_event.dispatched_at_ms == 900
   end
 
   defmodule SendingPublisher do

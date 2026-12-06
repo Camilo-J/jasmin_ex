@@ -30,6 +30,29 @@ defmodule JasminEx.Dlr.EventTest do
       assert decoded.deadline_ms == 86_401_000
     end
 
+    test "round-trips optional segment metadata and dispatched_at_ms" do
+      event = %{
+        kind: :submit_sm_resp,
+        gateway_id: "G1",
+        connector_id: "c1",
+        attempt: 1,
+        segment_index: 2,
+        total_segments: 3,
+        dispatched_at_ms: 950,
+        status: "ESME_ROK",
+        raw_smsc_id: "s2",
+        observed_at_ms: 1_000,
+        deadline_ms: 86_401_000
+      }
+
+      assert {:ok, binary} = Event.encode(event)
+      assert {:ok, decoded} = Event.decode(binary)
+      assert decoded.segment_index == 2
+      assert decoded.total_segments == 3
+      assert decoded.dispatched_at_ms == 950
+      assert decoded.event_id == "c1:G1:2:1:submit_sm_resp"
+    end
+
     test "omits raw_smsc_id when the submit failed" do
       event = %{
         kind: :submit_sm_resp,
@@ -45,6 +68,39 @@ defmodule JasminEx.Dlr.EventTest do
       assert {:ok, decoded} = Event.decode(binary)
       assert decoded.status == "ESME_RSUBMITFAIL"
       assert decoded.raw_smsc_id == nil
+    end
+  end
+
+  describe "submit_outcome codec" do
+    test "round-trips failed and unresolved submit outcomes without an SMSC response" do
+      for {outcome, reason} <- [{:failed, "disconnected"}, {:unresolved, "response_timeout"}] do
+        event = %{
+          kind: :submit_outcome,
+          gateway_id: "G1",
+          connector_id: "c1",
+          attempt: 2,
+          segment_index: 2,
+          total_segments: 3,
+          outcome: outcome,
+          reason: reason,
+          dispatched_at_ms: 900,
+          observed_at_ms: 1_000,
+          deadline_ms: 86_401_000
+        }
+
+        assert {:ok, binary} = Event.encode(event)
+        assert {:ok, decoded} = Event.decode(binary)
+        assert decoded.kind == :submit_outcome
+        assert decoded.gateway_id == "G1"
+        assert decoded.connector_id == "c1"
+        assert decoded.attempt == 2
+        assert decoded.segment_index == 2
+        assert decoded.total_segments == 3
+        assert decoded.outcome == outcome
+        assert decoded.reason == reason
+        assert decoded.dispatched_at_ms == 900
+        assert decoded.event_id == "c1:G1:2:2:submit_outcome"
+      end
     end
   end
 

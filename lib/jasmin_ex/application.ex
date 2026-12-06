@@ -152,8 +152,7 @@ defmodule JasminEx.Application do
     config = Keyword.fetch!(dlr_options, :config)
 
     known_publisher = fn key, payload ->
-      with "dlr.submit_sm_resp" <- key,
-           {:ok, event} <- known_event(payload, config),
+      with {:ok, event} <- connector_dlr_event(key, payload, config),
            {:ok, encoded} <- DlrEvent.encode(event),
            {module, context} <- publisher do
         module.publish(context, key, encoded)
@@ -183,6 +182,14 @@ defmodule JasminEx.Application do
     if Keyword.keyword?(connectors), do: inject.(connectors), else: Enum.map(connectors, inject)
   end
 
+  defp connector_dlr_event("dlr.submit_sm_resp", payload, config),
+    do: known_event(payload, config)
+
+  defp connector_dlr_event("dlr.submit_outcome", payload, config),
+    do: outcome_event(payload, config)
+
+  defp connector_dlr_event(_key, _payload, _config), do: {:error, :invalid_dlr_event}
+
   defp known_event(payload, config) do
     known = :json.decode(payload)
     now = known["observed_at_ms"]
@@ -191,11 +198,37 @@ defmodule JasminEx.Application do
     {:ok,
      %{
        kind: :submit_sm_resp,
-       gateway_id: known["gateway_id"],
+       gateway_id: known["message_id"] || known["gateway_id"],
        connector_id: known["connector_id"],
        attempt: known["attempt"],
+       segment_index: known["segment_index"],
+       total_segments: known["total_segments"],
+       dispatched_at_ms: known["dispatched_at_ms"],
        status: known["status"],
        raw_smsc_id: known["smsc_id"],
+       observed_at_ms: now,
+       deadline_ms: now + lifetime * 1000
+     }}
+  rescue
+    _ -> {:error, :invalid_dlr_event}
+  end
+
+  defp outcome_event(payload, config) do
+    outcome = :json.decode(payload)
+    now = outcome["observed_at_ms"]
+    lifetime = DlrConfig.lifetime_s(config, outcome["connector_id"])
+
+    {:ok,
+     %{
+       kind: :submit_outcome,
+       gateway_id: outcome["gateway_id"],
+       connector_id: outcome["connector_id"],
+       attempt: outcome["attempt"],
+       segment_index: outcome["segment_index"],
+       total_segments: outcome["total_segments"],
+       outcome: outcome["outcome"],
+       reason: outcome["reason"],
+       dispatched_at_ms: outcome["dispatched_at_ms"],
        observed_at_ms: now,
        deadline_ms: now + lifetime * 1000
      }}

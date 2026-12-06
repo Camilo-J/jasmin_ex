@@ -3,7 +3,7 @@ defmodule JasminEx.Dlr.LookupPlan do
 
   require Logger
 
-  alias JasminEx.Dlr.{Event, Lookup, Telemetry}
+  alias JasminEx.Dlr.{Aggregate, Event, Lookup, Telemetry}
   alias JasminEx.Dlr.Map, as: DlrMap
   alias JasminEx.StateStore
 
@@ -24,12 +24,36 @@ defmodule JasminEx.Dlr.LookupPlan do
 
   @spec process_event(map(), keyword()) :: :ok | :retry | :terminal
   def process_event(event, context) when is_map(event) and is_list(context) do
-    store = Keyword.fetch!(context, :store)
-    clock = Keyword.fetch!(context, :clock)
+    case fetch(store(context), event.event_id, clock(context)) do
+      {:ok, plan} -> execute(plan, context)
+      :missing -> dispatch_missing(event, context)
+      {:error, :expired} -> :terminal
+      {:error, {:malformed_plan, _reason}} -> :terminal
+      {:error, _reason} -> :retry
+    end
+  end
+
+  defp dispatch_missing(event, context) do
+    case resolve_gateway_event(event, context) do
+      {:ok, gateway_id, scoped_event} -> create_and_execute(gateway_id, scoped_event, context)
+      {:retry, _reason} -> :retry
+      {:terminal, _reason} -> :terminal
+    end
+  end
+
+  @doc """
+  Processes a DLR event behind a gateway-id boundary so future lookup
+  partitioning can route directly by message id without changing aggregation.
+  """
+  @spec process_for_gateway(binary(), map(), keyword()) :: :ok | :retry | :terminal
+  def process_for_gateway(gateway_id, event, context)
+      when is_binary(gateway_id) and is_map(event) and is_list(context) do
+    store = store(context)
+    clock = clock(context)
 
     case fetch(store, event.event_id, clock) do
       {:ok, plan} -> execute(plan, context)
-      :missing -> create_and_execute(event, context)
+      :missing -> create_and_execute(gateway_id, event, context)
       {:error, :expired} -> :terminal
       {:error, {:malformed_plan, _reason}} -> :terminal
       {:error, _reason} -> :retry
@@ -86,44 +110,212 @@ defmodule JasminEx.Dlr.LookupPlan do
     _error -> {:error, :invalid_plan}
   end
 
-  defp create_and_execute(event, context) do
-    with {:ok, plan} <- build(event, context),
-         :ok <- persist(Keyword.fetch!(context, :store), plan, Keyword.fetch!(context, :clock)) do
+  defp resolve_gateway_event(%{kind: kind, gateway_id: gateway_id} = event, _context)
+       when kind in [:submit_sm_resp, :submit_outcome] and is_binary(gateway_id) do
+    {:ok, gateway_id, event}
+  end
+
+  defp resolve_gateway_event(%{kind: :deliver_sm} = event, context) do
+    with :ok <- fresh_event(event, now_ms(clock(context))),
+         {:ok, record} <- fetch_reverse_for_receipt(event, context),
+         :ok <- match_receipt_group(event, record) do
+      scoped =
+        event
+        |> Map.put(:reverse_record, record)
+        |> Map.put(:segment_index, Map.get(record, :segment_index, 1))
+
+      {:ok, record.gateway_id, scoped}
+    end
+  end
+
+  defp resolve_gateway_event(_event, _context), do: {:terminal, :unknown_event}
+
+  defp fetch_reverse_for_receipt(event, context) do
+    case DlrMap.fetch_reverse(
+           store(context),
+           event.correlation_group,
+           event.raw_smsc_id,
+           clock(context)
+         ) do
+      {:ok, record} -> {:ok, record}
+      :missing -> {:retry, :reverse_map_missing}
+      {:error, {:malformed_map, _reason} = reason} -> {:terminal, reason}
+      {:error, reason} -> {:retry, {:store, reason}}
+    end
+  end
+
+  defp match_receipt_group(event, record) do
+    if event.correlation_group == record.correlation_group,
+      do: :ok,
+      else: {:terminal, :connector_mismatch}
+  end
+
+  defp create_and_execute(gateway_id, event, context) do
+    with {:ok, plan, next_aggregate} <- build(gateway_id, event, context),
+         :ok <- persist(store(context), plan, clock(context)),
+         :ok <- persist_aggregate(next_aggregate, context) do
       execute(plan, context)
     else
       {:retry, _reason} -> :retry
       {:terminal, _reason} -> :terminal
       {:error, {:malformed_plan, _reason}} -> :terminal
+      {:error, {:malformed_aggregate, _reason}} -> :terminal
       {:error, _reason} -> :retry
       {:ambiguous, _reason} -> :retry
     end
   end
 
-  defp build(%{kind: :submit_sm_resp} = event, context) do
-    inputs = [request: DlrMap.fetch_request(store(context), event.gateway_id, clock(context))]
-    to_plan(event, inputs, context)
-  end
+  defp build(gateway_id, %{kind: kind} = event, context)
+       when kind in [:submit_sm_resp, :submit_outcome] do
+    now = now_ms(clock(context))
 
-  defp build(%{kind: :deliver_sm} = event, context) do
-    reverse =
-      DlrMap.fetch_reverse(
-        store(context),
-        event.correlation_group,
-        event.raw_smsc_id,
-        clock(context)
-      )
-
-    case reverse do
-      {:ok, record} ->
-        request = DlrMap.fetch_request(store(context), record.gateway_id, clock(context))
-        to_plan(event, [reverse: reverse, request: request], context)
-
-      other ->
-        to_plan(event, [reverse: other], context)
+    with :ok <- fresh_event(event, now),
+         {:ok, request} <- fetch_request_for_submit(gateway_id, context),
+         :ok <- match_submit(gateway_id, event, request),
+         {:ok, aggregate} <- load_aggregate(gateway_id, request, now, context) do
+      plan_submit(event, request, aggregate, now)
     end
   end
 
-  defp build(_event, _context), do: {:terminal, :unknown_event}
+  defp build(gateway_id, %{kind: :deliver_sm} = event, context) do
+    reverse = {:ok, Map.fetch!(event, :reverse_record)}
+    request = DlrMap.fetch_request(store(context), gateway_id, clock(context))
+
+    case to_plan(event, [reverse: reverse, request: request], context) do
+      {:ok, plan} -> {:ok, plan, nil}
+      other -> other
+    end
+  end
+
+  defp build(_gateway_id, _event, _context), do: {:terminal, :unknown_event}
+
+  defp plan_submit(event, request, aggregate, now) do
+    input = submit_input(event)
+    {next_agg, acc_result} = Aggregate.record_submit(aggregate, input, now)
+
+    if request.level == 2 and input.outcome == :failed and request.total_segments == 1 do
+      {:terminal, :submit_failed_without_callback}
+    else
+      build_submit_plan(event, request, input, next_agg, acc_result)
+    end
+  end
+
+  defp build_submit_plan(event, request, input, next_agg, acc_result) do
+    cleanup = if Aggregate.all_closed?(next_agg), do: {:request, request.gateway_id}, else: nil
+    agg_to_persist = if cleanup == nil, do: next_agg, else: nil
+
+    {:ok,
+     %{
+       version: 1,
+       event_id: event.event_id,
+       phase: :planned,
+       expires_at_ms: event.deadline_ms,
+       job: acceptance_job(acc_result, event, request),
+       reverse: maybe_reverse(event, request, input, next_agg),
+       cleanup: cleanup
+     }, agg_to_persist}
+  end
+
+  defp acceptance_job({:closed, 1, payload}, event, request),
+    do: build_job(event, request, payload)
+
+  defp acceptance_job(_other, _event, _request), do: nil
+
+  defp maybe_reverse(
+         %{kind: :submit_sm_resp} = event,
+         request,
+         %{outcome: :accepted} = input,
+         agg
+       ) do
+    if Aggregate.delivery_open?(agg),
+      do: build_reverse(event, request, input.segment_index),
+      else: nil
+  end
+
+  defp maybe_reverse(_event, _request, _input, _agg), do: nil
+
+  defp submit_input(%{kind: :submit_sm_resp} = event) do
+    success? = event.status == "ESME_ROK" and is_binary(event.raw_smsc_id)
+
+    %{
+      segment_index: Map.get(event, :segment_index, 1),
+      outcome: if(success?, do: :accepted, else: :failed),
+      status: event.status,
+      raw_smsc_id: if(success?, do: event.raw_smsc_id, else: nil),
+      submit_proven: true,
+      uncorrelatable: not success?,
+      dispatched_at_ms: Map.get(event, :dispatched_at_ms)
+    }
+  end
+
+  defp submit_input(%{kind: :submit_outcome} = event) do
+    %{
+      segment_index: Map.get(event, :segment_index, 1),
+      outcome: event.outcome,
+      status: nil,
+      raw_smsc_id: nil,
+      submit_proven: false,
+      uncorrelatable: true,
+      dispatched_at_ms: Map.get(event, :dispatched_at_ms)
+    }
+  end
+
+  defp fetch_request_for_submit(gateway_id, context) do
+    case DlrMap.fetch_request(store(context), gateway_id, clock(context)) do
+      {:ok, %{level: level} = request} when level in [1, 2, 3] -> {:ok, request}
+      {:ok, _invalid_level} -> {:terminal, {:malformed_map, :invalid_state}}
+      :missing -> {:terminal, :submit_map_missing}
+      {:error, {:malformed_map, _reason} = reason} -> {:terminal, reason}
+      {:error, reason} -> {:retry, {:store, reason}}
+    end
+  end
+
+  defp load_aggregate(gateway_id, request, now, context) do
+    case Aggregate.fetch(store(context), gateway_id, clock(context)) do
+      {:ok, aggregate} -> {:ok, aggregate}
+      :missing -> {:ok, Aggregate.new(request, now)}
+      {:error, {:malformed_aggregate, _reason} = reason} -> {:terminal, reason}
+      {:error, reason} -> {:retry, {:store, reason}}
+    end
+  end
+
+  defp match_submit(gateway_id, event, request) do
+    if gateway_id == request.gateway_id and event.connector_id == request.connector_id,
+      do: :ok,
+      else: {:terminal, :connector_mismatch}
+  end
+
+  defp fresh_event(%{deadline_ms: deadline}, now) when deadline > now, do: :ok
+  defp fresh_event(_event, _now), do: {:terminal, :expired}
+
+  defp persist_aggregate(nil, _context), do: :ok
+
+  defp persist_aggregate(aggregate, context),
+    do: Aggregate.persist(store(context), aggregate, clock(context))
+
+  defp build_job(event, request, payload) do
+    %{
+      job_id: event.event_id,
+      event_id: event.event_id,
+      gateway_id: request.gateway_id,
+      url: request.url,
+      level: payload["level"],
+      created_at_ms: event.observed_at_ms,
+      deadline_ms: event.deadline_ms,
+      payload: payload
+    }
+  end
+
+  defp build_reverse(event, request, segment_index) do
+    %{
+      connector_id: request.connector_id,
+      correlation_group: request.correlation_group,
+      raw_smsc_id: event.raw_smsc_id,
+      gateway_id: request.gateway_id,
+      segment_index: segment_index,
+      expiry_s: request.expiry_s
+    }
+  end
 
   defp to_plan(event, inputs, context) do
     case Lookup.plan(event, Keyword.put(inputs, :now_ms, now_ms(clock(context)))) do
@@ -206,8 +398,10 @@ defmodule JasminEx.Dlr.LookupPlan do
   defp cleanup(nil, _context), do: :ok
 
   defp cleanup({:request, gateway_id}, context) do
-    case DlrMap.delete_request(store(context), gateway_id) do
-      result when result in [:deleted, :missing] -> :ok
+    with req when req in [:deleted, :missing] <- DlrMap.delete_request(store(context), gateway_id),
+         agg when agg in [:deleted, :missing] <- Aggregate.delete(store(context), gateway_id) do
+      :ok
+    else
       _other -> :retry
     end
   end
@@ -300,6 +494,7 @@ defmodule JasminEx.Dlr.LookupPlan do
       "correlation_group" => reverse.correlation_group,
       "raw_smsc_id" => reverse.raw_smsc_id,
       "gateway_id" => reverse.gateway_id,
+      "segment_index" => Map.get(reverse, :segment_index, 1),
       "expiry_s" => reverse.expiry_s
     }
   end
@@ -362,6 +557,7 @@ defmodule JasminEx.Dlr.LookupPlan do
       correlation_group: Map.get(map, "correlation_group", map["connector_id"]),
       raw_smsc_id: map["raw_smsc_id"],
       gateway_id: map["gateway_id"],
+      segment_index: Map.get(map, "segment_index", 1),
       expiry_s: map["expiry_s"]
     }
 

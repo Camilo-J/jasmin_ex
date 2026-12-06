@@ -2,6 +2,7 @@ defmodule JasminEx.Dlr.Config do
   @moduledoc false
 
   @default_window_s 3_600
+  @safety_margin_s 3_600
 
   defstruct enabled: false,
             queue_prefix: "jasmin_ex.dlr",
@@ -88,6 +89,15 @@ defmodule JasminEx.Dlr.Config do
   def lifetime_s(%__MODULE__{} = config, connector_id) do
     %{deadline_s: deadline, closed_retention_s: retention} = windows(config, connector_id)
     deadline + retention
+  end
+
+  @doc """
+  Safety TTL for open aggregation records: delivery deadline plus post-closure
+  retention window plus a fixed one-hour margin.
+  """
+  @spec open_ttl_s(t(), String.t()) :: pos_integer()
+  def open_ttl_s(%__MODULE__{} = config, connector_id) do
+    lifetime_s(config, connector_id) + @safety_margin_s
   end
 
   defp connector_list(connectors) do

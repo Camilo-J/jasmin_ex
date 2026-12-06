@@ -118,6 +118,7 @@ defmodule JasminEx.Dlr.Worker do
   defp outcome_for_policy(_outcome), do: :terminal
 
   defp allowed?(:lookup, "dlr.submit_sm_resp"), do: true
+  defp allowed?(:lookup, "dlr.submit_outcome"), do: true
   defp allowed?(:lookup, "dlr.deliver_sm"), do: true
   defp allowed?(:http, "dlr_thrower.http"), do: true
   defp allowed?(_kind, _key), do: false

@@ -357,16 +357,22 @@ defmodule JasminEx.MtSubmitPipeline.Production do
         {:error, :dlr_unavailable}
 
       store ->
+        config = dlr_config(opts)
+        windows = DlrConfig.windows(config, message.connector_id)
+
         DlrMap.register(
           store,
           %{
             gateway_id: message.bill_id,
             connector_id: message.connector_id,
-            correlation_group: correlation_group(opts, message.connector_id),
+            correlation_group: DlrConfig.correlation_group(config, message.connector_id),
             url: request.url,
             level: request.level,
             method: request.method,
-            expiry_s: dlr_lifetime_s(opts, message.connector_id)
+            total_segments: segment_count(message),
+            deadline_s: windows.deadline_s,
+            closed_retention_s: windows.closed_retention_s,
+            expiry_s: DlrConfig.open_ttl_s(config, message.connector_id)
           },
           Map.get(opts, :dlr_clock, {__MODULE__, :system})
         )
@@ -382,12 +388,6 @@ defmodule JasminEx.MtSubmitPipeline.Production do
         :ok
     end
   end
-
-  defp dlr_lifetime_s(opts, connector_id),
-    do: opts |> dlr_config() |> DlrConfig.lifetime_s(connector_id)
-
-  defp correlation_group(opts, connector_id),
-    do: opts |> dlr_config() |> DlrConfig.correlation_group(connector_id)
 
   defp dlr_config(opts), do: Map.get(opts, :dlr_config) || DlrConfig.new()
 

@@ -153,6 +153,22 @@ defmodule JasminEx.Dlr.MapTest do
       assert :missing = DlrMap.fetch_request(store, "G1", {Clock, 0})
     end
 
+    test "request map stores total_segments and delivery windows with legacy defaults", %{
+      store: store
+    } do
+      assert :ok =
+               DlrMap.register(
+                 store,
+                 request_attrs(%{total_segments: 3, deadline_s: 600, closed_retention_s: 300}),
+                 {Clock, 1_000}
+               )
+
+      assert {:ok, record} = DlrMap.fetch_request(store, "G1", {Clock, 1_000})
+      assert record.total_segments == 3
+      assert record.deadline_s == 600
+      assert record.closed_retention_s == 300
+    end
+
     test "gateway IDs are matched exactly without SMSC normalization", %{store: store} do
       assert :ok = DlrMap.register(store, request_attrs(%{gateway_id: "0abc"}), {Clock, 0})
       assert {:ok, record} = DlrMap.fetch_request(store, "0abc", {Clock, 0})
@@ -286,6 +302,22 @@ defmodule JasminEx.Dlr.MapTest do
                DlrMap.put_reverse(store, reverse_attrs(%{gateway_id: "G-other"}), {Clock, 0})
 
       assert :ets.tab2list(table) == before
+    end
+
+    test "same message reusing an SMSC id on a different segment index collides", %{store: store} do
+      assert :ok =
+               DlrMap.register(store, request_attrs(%{level: 2, total_segments: 2}), {Clock, 0})
+
+      assert :ok =
+               DlrMap.put_reverse(store, reverse_attrs(%{segment_index: 1}), {Clock, 0})
+
+      assert {:ok, %{segment_index: 1}} = DlrMap.fetch_reverse(store, "c1", "00ab12", {Clock, 0})
+
+      assert :ok =
+               DlrMap.put_reverse(store, reverse_attrs(%{segment_index: 1}), {Clock, 100})
+
+      assert {:error, :reverse_collision} =
+               DlrMap.put_reverse(store, reverse_attrs(%{segment_index: 2}), {Clock, 100})
     end
 
     test "a reused SMSC id is taken over when the holding message is closed", %{store: store} do
