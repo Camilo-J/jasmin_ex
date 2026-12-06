@@ -333,6 +333,15 @@ defmodule JasminEx.Smpp.FakeSMSC do
     Map.get(state.script, command_id, Map.get(state.script, :default, @default_action))
   end
 
+  defp apply_action(state, %PDU{command: :submit_sm} = pdu, {:reply_message_ids, [id | rest]}) do
+    next_script =
+      if rest == [],
+        do: Map.delete(state.script, :submit_sm),
+        else: Map.put(state.script, :submit_sm, {:reply_message_ids, rest})
+
+    reply_submit_id(%{state | script: next_script}, pdu.sequence_number, id)
+  end
+
   defp apply_action(state, %PDU{} = pdu, :auto_reply), do: reply_to(state, pdu, :ESME_ROK)
 
   defp apply_action(state, %PDU{} = pdu, {:reply_status, status}),
@@ -346,6 +355,25 @@ defmodule JasminEx.Smpp.FakeSMSC do
   defp apply_action(state, _pdu, :close) do
     if state.conn, do: :gen_tcp.close(state.conn)
     %{state | conn: nil, buffer: <<>>}
+  end
+
+  defp reply_submit_id(%{conn: nil} = state, _seq, _id), do: state
+
+  defp reply_submit_id(state, sequence_number, message_id) do
+    body = encode_struct_body(:submit_sm_resp, %Body.SubmitSMResp{message_id: message_id})
+
+    wire =
+      PDU.build(
+        command: :submit_sm_resp,
+        status: :ESME_ROK,
+        sequence_number: sequence_number,
+        body: body
+      )
+      |> PDU.encode()
+      |> IO.iodata_to_binary()
+
+    :ok = :gen_tcp.send(state.conn, wire)
+    state
   end
 
   defp reply_to(%{conn: nil} = state, _pdu, _status), do: state

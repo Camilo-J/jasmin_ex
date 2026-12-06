@@ -151,10 +151,22 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   end
 
   defp dispatch_multipart(message, router, queue, opts, multipart) do
-    case child_envelopes(message, opts, multipart) do
-      {:ok, envelopes} -> SegmentDispatch.run(router, queue, message.admission, envelopes)
+    with {:ok, envelopes} <- child_envelopes(message, opts, multipart),
+         :ok <- register_dlr(message, opts) do
+      router
+      |> SegmentDispatch.run(queue, message.admission, envelopes)
+      |> after_multipart_dispatch(message, opts)
+    else
+      {:ambiguous, reason} -> {:error, {:ambiguous, reason}}
       error -> error
     end
+  end
+
+  defp after_multipart_dispatch({:ok, _result} = ok, _message, _opts), do: ok
+
+  defp after_multipart_dispatch({:error, reason} = error, message, opts) do
+    if reason not in [:non_ok, :uncertain], do: _ = delete_dlr(message, opts)
+    error
   end
 
   defp dispatch_registered(message, router, queue, opts, envelope) do
@@ -212,7 +224,6 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     ]
 
     with {:ok, _template} <- plan(message, options ++ [reference: 1]),
-         :ok <- reject_multipart_dlr(opts),
          {:ok, reference} <- allocate_reference(opts),
          {:ok, plan} <- plan(message, options ++ [reference: reference]) do
       {:ok, Map.put(message, :multipart, %{plan: plan, reference: reference})}
@@ -225,11 +236,6 @@ defmodule JasminEx.MtSubmitPipeline.Production do
       other -> other
     end
   end
-
-  defp reject_multipart_dlr(%{dlr_request: %DlrRequest{enabled: true}}),
-    do: {:error, :multipart_dlr_not_supported}
-
-  defp reject_multipart_dlr(_opts), do: :ok
 
   defp allocate_reference(%{reference_allocator: allocator}) when is_function(allocator, 0) do
     case allocator.() do
@@ -283,7 +289,7 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   end
 
   defp child_envelope(message, opts, fingerprint, now, ttl_ms, segment) do
-    case segment_submit_sm(message, segment) do
+    case segment_submit_sm(message, segment, opts) do
       {:ok, submit_sm} ->
         Envelope.new(%{
           gateway_id: "#{message.bill_id}:#{segment.index}",
@@ -307,7 +313,7 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
-  defp segment_submit_sm(message, segment) do
+  defp segment_submit_sm(message, segment, opts) do
     submit = %{
       source_addr: message.from,
       destination_addr: message.to,
@@ -315,6 +321,9 @@ defmodule JasminEx.MtSubmitPipeline.Production do
       data_coding: message.coding,
       esm_class: segment.esm_class
     }
+
+    submit =
+      if request_receipt?(opts), do: Map.put(submit, :registered_delivery, 1), else: submit
 
     case sar_optional_parameters(segment) do
       {:ok, <<>>} ->

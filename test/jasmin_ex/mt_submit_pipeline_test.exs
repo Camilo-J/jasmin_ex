@@ -845,6 +845,48 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert record.correlation_group == "smsc-x"
     end
 
+    test "multipart DLR registers total_segments before enqueue and marks every child registered_delivery",
+         %{tmp_dir: tmp_dir} do
+      {router, queue} = start_pipeline(tmp_dir)
+      {store, log} = dlr_store()
+
+      dlr =
+        dlr_request!(%{"dlr" => "yes", "dlr-level" => "3", "dlr-url" => "http://example.com/dlr"})
+
+      input = Map.put(valid_input(), :content, String.duplicate("a", 255))
+
+      opts =
+        dlr_opts(router, queue, "mid-mp-dlr", store, log, dlr)
+        |> Map.put(:reference_allocator, fn -> {:ok, 7} end)
+
+      assert {:ok, "mid-mp-dlr"} = MtSubmitPipeline.submit(input, opts)
+      assert {:ok, record} = DlrMap.fetch_request(store, "mid-mp-dlr", {DlrClock, 1_000})
+      assert record.total_segments == 2
+      assert record.level == 3
+
+      envelopes = FakeQueue.envelopes(queue)
+      assert length(envelopes) == 2
+      assert Enum.all?(envelopes, &(&1.submit_sm.registered_delivery == 1))
+      assert List.first(Agent.get(log, & &1)) == :register
+    end
+
+    test "multipart DLR store failure aborts before billing admission or enqueue", %{
+      tmp_dir: tmp_dir
+    } do
+      {router, queue} = start_pipeline(tmp_dir)
+      {store, log} = dlr_store(put: {:error, :unavailable})
+      dlr = dlr_request!(%{"dlr" => "yes", "dlr-url" => "http://example.com/dlr"})
+      input = Map.put(valid_input(), :content, String.duplicate("a", 255))
+
+      opts =
+        dlr_opts(router, queue, "mid-mp-fail", store, log, dlr)
+        |> Map.put(:reference_allocator, fn -> {:ok, 8} end)
+
+      assert {:error, {:dispatch, :unavailable}} = MtSubmitPipeline.submit(input, opts)
+      assert FakeQueue.envelopes(queue) == []
+      assert Routing.snapshot(router).reservations == %{}
+    end
+
     test "ambiguous enqueue leaves the billing reservation open", %{tmp_dir: tmp_dir} do
       {router, queue} = start_pipeline(tmp_dir, queue_reply: {:ambiguous, :timeout})
 

@@ -62,10 +62,12 @@ Values marked as attempts are *additional* attempts after the first delivery.
 | `dlr_closed_retention_s` | `3600` | Post-closure retention window; connectors override it with `dlr_closed_retention`. |
 
 Each SMPP connector also accepts `dlr_correlation_group`, which defaults to its
-connector id. Until delivery aggregation is implemented, a message's
-correlation records and its connector's receipt events live for the deadline
-plus the post-closure window of the connector that submitted it (two hours by
-default). `dlr_expiry_s` and the connector `dlr_expiry` were removed.
+connector id. Open request and aggregate records carry a safety TTL of
+`dlr_deadline + dlr_closed_retention + 3600` seconds (one-hour fixed margin) of
+the connector that submitted the message; after closure and broker confirmation,
+the compact closed marker and reverse correlation keys expire at
+`closed_at + dlr_closed_retention`. `dlr_expiry_s` and the connector
+`dlr_expiry` were removed.
 
 The validated production defaults use the existing `StateStore.Redix`,
 `TopicPublisher`, `HttpClient.Mint`, and the system clock. Explicit `:store`,
@@ -77,12 +79,17 @@ test and must not be copied into production configuration.
 ## Ownership and failure behavior
 
 `messaging` is a durable topic exchange. `<prefix>.dlx` is a fanout dead-letter
-exchange. `<prefix>.lookup.v1` binds `dlr.*`; `<prefix>.http.v1` binds
-`dlr_thrower.http`; `<prefix>.dead.v1` binds the DLX. Lookup and HTTP are quorum
-queues with a single active consumer, at-least-once dead-lettering, broker-owned
-delayed retries, `reject-publish` overflow and the configured delivery limits.
-The dead queue is durable quorum and is not a retry queue. These queues are
-separate from MT work queues; the DLR workers never consume MT work.
+exchange. `<prefix>.lookup.v1` binds `dlr.*` (handling `dlr.submit_sm_resp`,
+`dlr.submit_outcome`, `dlr.deliver_sm`, and `dlr.deadline`); `<prefix>.http.v1`
+binds `dlr_thrower.http`; `<prefix>.dead.v1` binds the DLX. Four tiered quorum
+deadline wait queues (`<prefix>.deadline.wait.{1h,10m,1m,10s}`) bind
+`dlr_deadline.wait.{1h,10m,1m,10s}` and dead-letter into `messaging` with
+routing key `dlr.deadline` after the lookup queue is declared and bound. Lookup
+and HTTP are quorum queues with a single active consumer, at-least-once
+dead-lettering, broker-owned delayed retries, `reject-publish` overflow and the
+configured delivery limits. The dead queue is durable quorum and is not a retry
+queue. These queues are separate from MT work queues; the DLR workers never
+consume MT work.
 
 If the broker is unavailable at startup, readiness retries with bounded
 250–5000 ms backoff and does not start DLR consumers first. Connection/channel
@@ -118,25 +125,29 @@ failures retry within the broker-owned budget. There is one network attempt
 per HTTP job, not an inner Mint retry loop.
 
 HTTP callbacks are POST requests with `Content-Type: application/json` and the
-unified payload described under "Callback contract" below; `dlr-method=GET` is
-rejected with `invalid_dlr_method`. Single-segment messages send one acceptance
-callback and one delivery callback when a receipt closes delivery
-(`DELIVERED` or `FAILED`); intermediate receipts keep correlation without a
-callback. Delivery closure on the deadline (`UNRESOLVED`) is not implemented
-yet. The destination policy rejects
+unified payload described under "Callback contract" below for both single and
+multipart messages; `dlr-method=GET` is rejected with `invalid_dlr_method`.
+Acceptance (`level: 1`) closes when all required segments finish submission
+attempts (`ACCEPTED`, `FAILED`, or `UNRESOLVED`). Delivery (`level: 2`) closes
+as `DELIVERED` when every segment receives `DELIVRD`, `FAILED` immediately on a
+definitive receipt or submission failure, `UNRESOLVED` with reason
+`SUBMIT_UNCONFIRMED` once every segment is decided or uncorrelatable, or
+`UNRESOLVED` with reason `DLR_TIMEOUT` when the delivery deadline wake-up fires;
+intermediate receipts update latest segment evidence without a callback. The
+destination policy rejects
 private or otherwise disallowed resolved addresses by default, pins the
 approved peer while preserving the original Host/TLS hostname, verifies TLS,
 and does not follow redirects. Mint bounds connect time (default 5000 ms),
 response headers (16384 bytes), and response body (65536 bytes). A redirect
 response is classified by status and ACK body without following its Location.
 
-## Unified DLR contract — agreed design (partially implemented)
+## Unified DLR contract
 
-This section records the agreed direction for [issue #91](https://github.com/Camilo-J/jasmin_ex/issues/91),
-not a released feature or a complete implementation specification. Multipart
-requests with enabled DLR still return HTTP 400 `multipart_dlr_not_supported`.
-Implemented so far: the deadline and retention configuration, correlation
-groups, and the JSON callback contract for single-segment messages.
+This section documents the unified JSON DLR contract implemented for
+[issue #91](https://github.com/Camilo-J/jasmin_ex/issues/91) across single and
+multipart HTTP submissions. Multipart requests with enabled DLR are accepted
+and aggregated under the same callback shape, deadline, closed-state record,
+and retention policy as single-segment messages.
 
 ### Callback contract
 
@@ -477,11 +488,22 @@ marker and is only logged and counted, without a callback. The same marker
 tells the reused-id rule that the previous message is closed. After the window,
 nothing remains and a late receipt is recorded as an orphan.
 
-Production currently uses Redis through `StateStore.Redix`. Capacity planning
-must account for active and retained messages, segments per message, correlation
-keys, serialized values, operation volume, and deployment overhead. A compact
-closed marker does not eliminate the cost of correlation keys. No memory or cost
-estimate has been measured for the proposed aggregate records yet.
+Production currently uses Redis/Valkey through `StateStore.Redix`. Capacity
+planning must account for active and retained messages, segments per message,
+correlation keys, serialized values, operation volume, and deployment overhead.
+A compact closed marker does not eliminate the cost of correlation keys.
+
+Measured via `MEMORY USAGE` in `test/jasmin_ex/dlr/capacity_test.exs` against
+pinned `valkey/valkey:9.1.1`:
+
+| Stored key | Measured `MEMORY USAGE` | Notes |
+|---|---:|---|
+| Open request record (`DLR\x01req...`) | 576 B | Per open message (`gateway_id`, URL, windows, `total_segments`). |
+| Open aggregate, 1 segment (`DLR\x01agg...`) | 1,152 B | Includes submit + intermediate receipt evidence for 1 segment. |
+| Open aggregate, 3 segments (`DLR\x01agg...`) | 1,920 B | ~384 B marginal per additional segment with evidence. |
+| Reverse correlation key (`DLR\x01rev...`) | 432 B | One per correlated segment (`correlation_group`, normalized SMSC id). |
+| Closed record, pending (`DLR\x01cls...`) | 1,664 B | Transient before broker confirm (3-segment frozen payload). |
+| Closed marker, shrunk (`DLR\x01cls...`) | 352 B | Retained for `closed_at + dlr_closed_retention` (~79% smaller than pending). |
 
 ### Implementation decisions
 

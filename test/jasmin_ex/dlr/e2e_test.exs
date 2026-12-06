@@ -5,7 +5,7 @@ defmodule JasminEx.Dlr.E2ETest do
   @moduletag timeout: 120_000
 
   alias JasminEx.Application, as: JasminApp
-  alias JasminEx.Dlr.{Event, LookupPlan, Readiness}
+  alias JasminEx.Dlr.{Aggregate, ClosedRecord, Event, LookupPlan, Readiness}
   alias JasminEx.Dlr.Map, as: DlrMap
   alias JasminEx.Dlr.Supervisor, as: DlrSupervisor
   alias JasminEx.FakeDlrEndpoint
@@ -363,6 +363,207 @@ defmodule JasminEx.Dlr.E2ETest do
   end
 
   @tag :tmp_dir
+  test "multipart HTTP intake delivers unified level-1 ACCEPTED and level-2 DELIVERED JSON callbacks",
+       %{tmp_dir: tmp_dir} do
+    broker = RabbitMQHarness.new(port: available_port!())
+    :ok = RabbitMQHarness.start!(broker)
+    on_exit(fn -> RabbitMQHarness.stop!(broker) end)
+
+    state_store = StateStoreHarness.start!()
+    on_exit(fn -> StateStoreHarness.stop!(state_store) end)
+
+    {:ok, smsc_port, smsc} =
+      FakeSMSC.start_link(script: %{submit_sm: {:reply_message_ids, ["mp-seg-1", "mp-seg-2"]}})
+
+    on_exit(fn -> safe_stop(smsc, &GenServer.stop/1) end)
+    smsc_ref = FakeSMSC.subscribe_pdus(smsc)
+
+    {:ok, endpoint} =
+      FakeDlrEndpoint.start_link(
+        script: [{:reply, 200, "ACK/Jasmin"}, {:reply, 200, "ACK/Jasmin"}]
+      )
+
+    on_exit(fn -> FakeDlrEndpoint.stop(endpoint) end)
+    env = Map.new(RabbitMQHarness.compose_environment(broker))
+    prefix = "jasmin_ex.dlr.mp.e2e.#{System.unique_integer([:positive])}"
+
+    messaging = [
+      enabled: true,
+      host: "127.0.0.1",
+      port: RabbitMQHarness.port(broker),
+      username: env["RABBITMQ_TEST_USER"],
+      password: env["RABBITMQ_TEST_PASSWORD"]
+    ]
+
+    store_config = [
+      host: "127.0.0.1",
+      port: state_store.port,
+      password:
+        Map.fetch!(
+          Map.new(StateStoreHarness.compose_environment(state_store)),
+          "STATE_STORE_TEST_PASSWORD"
+        ),
+      prefix: prefix
+    ]
+
+    connector_id = "dlr-mp-e2e"
+
+    connector = [
+      connector_id: connector_id,
+      host: ~c"127.0.0.1",
+      port: smsc_port,
+      system_id: "user",
+      password: "pw",
+      system_type: "type",
+      bind_as: :transceiver,
+      reconnect_base_ms: 50,
+      reconnect_cap_ms: 50,
+      reconnect_jitter: false,
+      messaging: messaging
+    ]
+
+    declare_mt_queue!(messaging, connector_id)
+
+    dlr = [
+      enabled: true,
+      queue_prefix: prefix,
+      http_delay_ms: 125,
+      http_timeout_ms: 1_234,
+      http_client:
+        {JasminEx.Dlr.HttpClient.Mint,
+         [
+           resolver: {FakeDlrEndpoint.Resolver, %{"callback.test" => [{127, 0, 0, 1}]}},
+           allow: [{"callback.test", {127, 0, 0, 1}}]
+         ]}
+    ]
+
+    original_env =
+      for key <- [:messaging, :state_store],
+          into: %{},
+          do: {key, Application.get_env(:jasmin_ex, key, :unset)}
+
+    assert :ok = Application.stop(:jasmin_ex)
+    Application.put_env(:jasmin_ex, :messaging, messaging)
+    Application.put_env(:jasmin_ex, :state_store, store_config)
+
+    on_exit(fn ->
+      Enum.each(original_env, fn
+        {key, :unset} -> Application.delete_env(:jasmin_ex, key)
+        {key, value} -> Application.put_env(:jasmin_ex, key, value)
+      end)
+
+      {:ok, _} = Application.ensure_all_started(:jasmin_ex)
+    end)
+
+    children =
+      JasminApp.children(
+        state_store: store_config,
+        routing: [snapshot_path: Path.join(tmp_dir, "routing.json")],
+        messaging: messaging,
+        dlr: dlr,
+        smpp_connectors: [connector],
+        http_api: [enabled: true, port: 0, queue: {WorkQueue, %{publisher: Publisher}}]
+      )
+
+    {:ok, app} = Supervisor.start_link(children, strategy: :one_for_one)
+    on_exit(fn -> safe_stop(app, &Supervisor.stop/1) end)
+
+    assert eventually(fn -> Readiness.status().ready end, 8_000)
+    configure_route(connector_id)
+    assert :ok = FakeSMSC.wait_connected(smsc, 5_000)
+
+    {HttpSupervisor, http_pid, :supervisor, _} =
+      Enum.find(Supervisor.which_children(app), fn {id, _, _, _} -> id == HttpSupervisor end)
+
+    {:ok, _} = Application.ensure_all_started(:inets)
+    callback_url = FakeDlrEndpoint.url(endpoint, "callback.test")
+
+    body =
+      URI.encode_query(%{
+        "username" => "alice",
+        "password" => "s3cret",
+        "to" => "21200000",
+        "from" => "1616",
+        "content" => String.duplicate("a", 255),
+        "dlr" => "yes",
+        "dlr-url" => callback_url,
+        "dlr-level" => "3",
+        "dlr-method" => "POST"
+      })
+
+    url = ~c"http://127.0.0.1:#{HttpSupervisor.port(http_pid)}/send"
+
+    assert {:ok, {{_, 200, _}, _, gateway_body}} =
+             :httpc.request(:post, {url, [], ~c"application/x-www-form-urlencoded", body}, [],
+               body_format: :binary
+             )
+
+    gateway_id = String.trim(gateway_body)
+    assert_receive {:fake_smsc_pdu, ^smsc_ref, %{command: :submit_sm}}, 5_000
+    assert_receive {:fake_smsc_pdu, ^smsc_ref, %{command: :submit_sm}}, 5_000
+
+    assert eventually(fn -> length(FakeDlrEndpoint.requests(endpoint)) == 1 end, 10_000)
+    [%{body: l1_body}] = FakeDlrEndpoint.requests(endpoint)
+    l1 = :json.decode(l1_body)
+
+    assert l1["id"] == gateway_id
+    assert l1["level"] == 1
+    assert l1["status"] == "ACCEPTED"
+    assert l1["connector"] == connector_id
+    assert l1["total_segments"] == 2
+
+    assert [
+             %{"index" => 1, "id_smsc" => "mp-seg-1", "message_status" => "ESME_ROK"},
+             %{"index" => 2, "id_smsc" => "mp-seg-2", "message_status" => "ESME_ROK"}
+           ] = l1["segments"]
+
+    assert :ok = FakeSMSC.send_bytes(smsc, receipt_bytes("mp-seg-1", 101))
+
+    assert_receive {:fake_smsc_pdu, ^smsc_ref, %{command: :deliver_sm_resp, status: :ESME_ROK}},
+                   5_000
+
+    Process.sleep(300)
+    assert length(FakeDlrEndpoint.requests(endpoint)) == 1
+
+    assert :ok = FakeSMSC.send_bytes(smsc, receipt_bytes("mp-seg-2", 102))
+
+    assert_receive {:fake_smsc_pdu, ^smsc_ref, %{command: :deliver_sm_resp, status: :ESME_ROK}},
+                   5_000
+
+    assert eventually(fn -> length(FakeDlrEndpoint.requests(endpoint)) == 2 end, 10_000)
+    [_, %{body: l2_body}] = FakeDlrEndpoint.requests(endpoint)
+    l2 = :json.decode(l2_body)
+
+    assert l2["id"] == gateway_id
+    assert l2["level"] == 2
+    assert l2["status"] == "DELIVERED"
+    assert l2["connector"] == connector_id
+    assert l2["total_segments"] == 2
+
+    assert [
+             %{"index" => 1, "id_smsc" => "mp-seg-1", "message_status" => "DELIVRD"},
+             %{"index" => 2, "id_smsc" => "mp-seg-2", "message_status" => "DELIVRD"}
+           ] = l2["segments"]
+
+    store = {Store, Store.context(StoreConfig.new!(store_config))}
+    clock = {ConnectorWorker, :system}
+
+    assert eventually(
+             fn ->
+               DlrMap.fetch_request(store, gateway_id, clock) == :missing and
+                 Aggregate.fetch(store, gateway_id, clock) == :missing
+             end,
+             8_000
+           )
+
+    assert {:ok, %ClosedRecord{pending_publish: false, job: nil, status: "ACCEPTED"}} =
+             ClosedRecord.fetch(store, gateway_id, 1, clock)
+
+    assert {:ok, %ClosedRecord{pending_publish: false, job: nil, status: "DELIVERED"}} =
+             ClosedRecord.fetch(store, gateway_id, 2, clock)
+  end
+
+  @tag :tmp_dir
   test "broker absence during application startup delays consumers until topology is ready", %{
     tmp_dir: tmp_dir
   } do
@@ -428,9 +629,9 @@ defmodule JasminEx.Dlr.E2ETest do
     send(recipient, {:dlr_settlement, metadata})
   end
 
-  defp receipt_bytes do
+  defp receipt_bytes(smsc_id \\ "fake-msg-id", seq \\ 77) do
     text =
-      "id:fake-msg-id sub:001 dlvrd:001 submit date:2609231100 done date:2609231101 stat:DELIVRD err:000 Text:hello"
+      "id:#{smsc_id} sub:001 dlvrd:001 submit date:2609231100 done date:2609231101 stat:DELIVRD err:000 Text:hello"
 
     receipt = %Body.DeliverSM{source_addr: "src", destination_addr: "1616", short_message: text}
     {:ok, body} = Body.encode(:deliver_sm, receipt)
@@ -438,7 +639,7 @@ defmodule JasminEx.Dlr.E2ETest do
     PDU.build(
       command: :deliver_sm,
       status: :ESME_ROK,
-      sequence_number: 77,
+      sequence_number: seq,
       body: IO.iodata_to_binary(body)
     )
     |> PDU.encode()
