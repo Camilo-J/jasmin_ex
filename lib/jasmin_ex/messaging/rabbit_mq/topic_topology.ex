@@ -1,18 +1,24 @@
 defmodule JasminEx.Messaging.RabbitMQ.TopicTopology do
   @moduledoc false
 
-  alias JasminEx.Dlr.Config
+  alias JasminEx.Dlr.{Config, Deadline}
   alias JasminEx.Messaging.RabbitMQ.Client
 
   @exchange "messaging"
 
   def names(prefix) when is_binary(prefix) do
+    deadline_wait =
+      Map.new(Deadline.tiers(), fn {tier, _ttl_ms} ->
+        {tier, Deadline.queue_name(prefix, tier)}
+      end)
+
     %{
       exchange: @exchange,
       dlx: prefix <> ".dlx",
       lookup: prefix <> ".lookup.v1",
       http: prefix <> ".http.v1",
-      dead: prefix <> ".dead.v1"
+      dead: prefix <> ".dead.v1",
+      deadline_wait: deadline_wait
     }
   end
 
@@ -54,9 +60,32 @@ defmodule JasminEx.Messaging.RabbitMQ.TopicTopology do
          {:ok, _} <- client.declare_queue(channel, names.dead, queue_opts(dead_arguments())),
          :ok <- client.bind_queue(channel, names.lookup, names.exchange, routing_key: "dlr.*"),
          :ok <-
-           client.bind_queue(channel, names.http, names.exchange, routing_key: "dlr_thrower.http") do
-      client.bind_queue(channel, names.dead, names.dlx, routing_key: "")
+           client.bind_queue(channel, names.http, names.exchange, routing_key: "dlr_thrower.http"),
+         :ok <- client.bind_queue(channel, names.dead, names.dlx, routing_key: "") do
+      declare_deadline_wait_queues(client, channel, names)
     end
+  end
+
+  defp declare_deadline_wait_queues(client, channel, names) do
+    Enum.reduce_while(Deadline.tiers(), :ok, fn {tier, ttl_ms}, :ok ->
+      queue = Map.fetch!(names.deadline_wait, tier)
+
+      opts =
+        Client.wait_queue_declare_opts("dlr.deadline",
+          exchange: names.exchange,
+          ttl_ms: ttl_ms
+        )
+
+      with {:ok, _} <- retry_queue(client, channel, queue, opts[:arguments]),
+           :ok <-
+             client.bind_queue(channel, queue, names.exchange,
+               routing_key: Deadline.routing_key(tier)
+             ) do
+        {:cont, :ok}
+      else
+        error -> {:halt, error}
+      end
+    end)
   end
 
   defp retry_arguments(dlx, delay_ms, delivery_limit) do

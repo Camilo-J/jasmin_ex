@@ -1,7 +1,7 @@
 defmodule JasminEx.Dlr.LookupPlanTest do
   use ExUnit.Case, async: true
 
-  alias JasminEx.Dlr.{Aggregate, ClosedRecord, LookupPlan, Worker}
+  alias JasminEx.Dlr.{Aggregate, ClosedRecord, Event, LookupPlan, Worker}
   alias JasminEx.Dlr.Map, as: DlrMap
 
   defmodule Clock do
@@ -814,6 +814,159 @@ defmodule JasminEx.Dlr.LookupPlanTest do
                clock: {Clock, 305_000},
                publisher: publisher
              )
+  end
+
+  test "schedules one wake-up per delivery message on first dispatch, re-tiers early wake-ups, and closes DLR_TIMEOUT when due" do
+    {:ok, agent} = Agent.start_link(fn -> %{entries: %{}, events: []} end)
+    store = {Store, agent}
+    test = self()
+
+    :ok =
+      DlrMap.register(
+        store,
+        request_fixture(%{
+          level: 2,
+          total_segments: 2,
+          deadline_s: 700,
+          closed_retention_s: 300,
+          expiry_s: 4_600
+        }),
+        {Clock, 1_000}
+      )
+
+    publisher = fn job ->
+      send(test, {:published, job})
+      :ok
+    end
+
+    deadline_publisher = fn routing_key, payload ->
+      send(test, {:wakeup, routing_key, payload})
+      :ok
+    end
+
+    base_ctx = [store: store, publisher: publisher, deadline_publisher: deadline_publisher]
+
+    # Segment 1 dispatch schedules one wake-up (remaining = 700_000ms -> 10m tier).
+    assert :ok =
+             LookupPlan.process_event(
+               Map.merge(submit_event(), %{
+                 event_id: "sub-1",
+                 segment_index: 1,
+                 total_segments: 2,
+                 raw_smsc_id: "s1",
+                 dispatched_at_ms: 1_000,
+                 observed_at_ms: 1_000,
+                 deadline_ms: 4_601_000
+               }),
+               Keyword.put(base_ctx, :clock, {Clock, 1_000})
+             )
+
+    assert_receive {:wakeup, "dlr_deadline.wait.10m", wakeup1_payload}
+    assert {:ok, wakeup1} = Event.decode(wakeup1_payload)
+    assert wakeup1.gateway_id == "G1"
+    assert wakeup1.deadline_at_ms == 701_000
+    assert wakeup1.hop == 1
+
+    # Segment 2 dispatch does NOT schedule a second wake-up.
+    assert :ok =
+             LookupPlan.process_event(
+               Map.merge(submit_event(), %{
+                 event_id: "sub-2",
+                 segment_index: 2,
+                 total_segments: 2,
+                 raw_smsc_id: "s2",
+                 dispatched_at_ms: 2_000,
+                 observed_at_ms: 2_000,
+                 deadline_ms: 4_601_000
+               }),
+               Keyword.put(base_ctx, :clock, {Clock, 2_000})
+             )
+
+    refute_receive {:wakeup, _key, _payload}
+
+    # Wake-up 1 expires at t = 601_000 (100_000ms left -> re-tiers to 1m with hop 2).
+    assert :ok =
+             LookupPlan.process_event(
+               wakeup1,
+               Keyword.put(base_ctx, :clock, {Clock, 601_000})
+             )
+
+    refute_receive {:published, _job}
+    assert_receive {:wakeup, "dlr_deadline.wait.1m", wakeup2_payload}
+    assert {:ok, wakeup2} = Event.decode(wakeup2_payload)
+    assert wakeup2.hop == 2
+    assert wakeup2.deadline_at_ms == 701_000
+
+    # Wake-up 2 arrives past deadline (t = 705_000 >= 701_000) -> closes UNRESOLVED / DLR_TIMEOUT.
+    assert :ok =
+             LookupPlan.process_event(
+               wakeup2,
+               Keyword.put(base_ctx, :clock, {Clock, 705_000})
+             )
+
+    assert_receive {:published, %{level: 2, payload: payload}}
+    assert payload["status"] == "UNRESOLVED"
+    assert payload["reason"] == "DLR_TIMEOUT"
+    assert payload["connector"] == "c1"
+
+    assert payload["segments"] == [
+             %{"index" => 1, "id_smsc" => "s1"},
+             %{"index" => 2, "id_smsc" => "s2"}
+           ]
+
+    # Closed marker is shrunk and reverse keys expire at closed_at + closed_retention_s (705_000 + 300_000).
+    assert {:ok,
+            %ClosedRecord{
+              pending_publish: false,
+              job: nil,
+              status: "UNRESOLVED",
+              reason: "DLR_TIMEOUT",
+              expires_at_ms: 1_005_000
+            }} =
+             ClosedRecord.fetch(store, "G1", 2, {Clock, 705_000})
+
+    assert {:ok, %{expires_at_ms: 1_005_000}} =
+             DlrMap.fetch_reverse(store, "c1", "s1", {Clock, 705_000})
+
+    assert :missing = DlrMap.fetch_request(store, "G1", {Clock, 705_000})
+    assert :missing = Aggregate.fetch(store, "G1", {Clock, 705_000})
+
+    # Duplicate wake-up after closure is a no-op.
+    assert :ok =
+             LookupPlan.process_event(
+               %{wakeup2 | event_id: "deadline:G1:701000:3", hop: 3},
+               Keyword.put(base_ctx, :clock, {Clock, 710_000})
+             )
+
+    refute_receive {:published, _job}
+    refute_receive {:wakeup, _key, _payload}
+  end
+
+  test "level 1 acceptance-only requests never schedule a delivery deadline wake-up" do
+    {:ok, agent} = Agent.start_link(fn -> %{entries: %{}, events: []} end)
+    store = {Store, agent}
+    test = self()
+
+    :ok = DlrMap.register(store, request_fixture(%{level: 1, total_segments: 2}), {Clock, 1_000})
+
+    assert :ok =
+             LookupPlan.process_event(
+               Map.merge(submit_event(), %{
+                 event_id: "sub-l1",
+                 segment_index: 1,
+                 total_segments: 2,
+                 dispatched_at_ms: 1_000
+               }),
+               store: store,
+               clock: {Clock, 1_000},
+               publisher: fn _ -> :ok end,
+               deadline_publisher: fn key, payload ->
+                 send(test, {:wakeup, key, payload})
+                 :ok
+               end
+             )
+
+    refute_receive {:wakeup, _key, _payload}
   end
 
   test "worker accepts a context-bearing processor tuple" do

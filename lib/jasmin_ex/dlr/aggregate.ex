@@ -53,6 +53,7 @@ defmodule JasminEx.Dlr.Aggregate do
             deadline_at_ms: nil,
             expires_at_ms: 0,
             submit_proven: false,
+            wakeup_scheduled: false,
             acceptance: nil,
             delivery: nil,
             segments: %{}
@@ -71,6 +72,7 @@ defmodule JasminEx.Dlr.Aggregate do
           deadline_at_ms: integer() | nil,
           expires_at_ms: integer(),
           submit_proven: boolean(),
+          wakeup_scheduled: boolean(),
           acceptance: stage_state(),
           delivery: stage_state(),
           segments: %{optional(pos_integer()) => map()}
@@ -240,6 +242,26 @@ defmodule JasminEx.Dlr.Aggregate do
     end
   end
 
+  @spec mark_wakeup_scheduled(t()) :: t()
+  def mark_wakeup_scheduled(%__MODULE__{} = aggregate),
+    do: %{aggregate | wakeup_scheduled: true}
+
+  @doc """
+  Closes an open delivery stage as `UNRESOLVED` with reason `DLR_TIMEOUT` when
+  the delivery decision deadline has passed.
+  """
+  @spec expire_delivery(t(), integer()) ::
+          {t(), :not_requested | :already_closed | {:closed, 2, map()}}
+  def expire_delivery(%__MODULE__{delivery: %{status: :not_requested}} = aggregate, _now_ms),
+    do: {aggregate, :not_requested}
+
+  def expire_delivery(%__MODULE__{delivery: %{status: :closed}} = aggregate, _now_ms),
+    do: {aggregate, :already_closed}
+
+  def expire_delivery(%__MODULE__{} = aggregate, now_ms) when is_integer(now_ms) do
+    close_delivery(aggregate, "UNRESOLVED", "DLR_TIMEOUT", now_ms)
+  end
+
   @spec persist(StateStore.store(), t(), {module(), term()}) ::
           :ok | {:error | :ambiguous, term()}
   def persist(store, aggregate, clock) when is_map(aggregate) do
@@ -280,6 +302,7 @@ defmodule JasminEx.Dlr.Aggregate do
       "deadline_at_ms" => encode_nullable(aggregate.deadline_at_ms),
       "expires_at_ms" => aggregate.expires_at_ms,
       "submit_proven" => aggregate.submit_proven,
+      "wakeup_scheduled" => aggregate.wakeup_scheduled,
       "acceptance" => encode_stage(aggregate.acceptance),
       "delivery" => encode_stage(aggregate.delivery),
       "segments" => encode_segments(aggregate.segments)
@@ -486,6 +509,7 @@ defmodule JasminEx.Dlr.Aggregate do
          deadline_at_ms: deadline_at_ms,
          expires_at_ms: expires_at_ms,
          submit_proven: submit_proven,
+         wakeup_scheduled: Map.get(map, "wakeup_scheduled", false) == true,
          acceptance: acceptance,
          delivery: delivery,
          segments: segments

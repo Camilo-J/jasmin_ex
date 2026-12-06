@@ -3,12 +3,13 @@ defmodule JasminEx.Dlr.LookupPlan do
 
   require Logger
 
-  alias JasminEx.Dlr.{Aggregate, ClosedRecord, Event, Telemetry}
+  alias JasminEx.Dlr.{Aggregate, ClosedRecord, Deadline, Event, Telemetry}
   alias JasminEx.Dlr.Map, as: DlrMap
   alias JasminEx.StateStore
 
   @phases [:planned, :forwarded, :complete]
   @default_closed_retention_s 3_600
+  @min_deadline_job_ttl_s 300
 
   @spec key(binary()) :: binary()
   def key(event_id) when is_binary(event_id) do
@@ -94,6 +95,7 @@ defmodule JasminEx.Dlr.LookupPlan do
         }
         |> maybe_encode_extra_jobs(Map.get(plan, :extra_jobs))
         |> maybe_encode_closure(Map.get(plan, :closure))
+        |> maybe_encode_wakeup(Map.get(plan, :wakeup))
 
       {:ok, payload |> :json.encode() |> IO.iodata_to_binary()}
     end
@@ -115,7 +117,7 @@ defmodule JasminEx.Dlr.LookupPlan do
   end
 
   defp resolve_gateway_event(%{kind: kind, gateway_id: gateway_id} = event, _context)
-       when kind in [:submit_sm_resp, :submit_outcome] and is_binary(gateway_id) do
+       when kind in [:submit_sm_resp, :submit_outcome, :deadline] and is_binary(gateway_id) do
     {:ok, gateway_id, event}
   end
 
@@ -209,7 +211,91 @@ defmodule JasminEx.Dlr.LookupPlan do
     end
   end
 
+  defp build(gateway_id, %{kind: :deadline} = event, context) do
+    now = now_ms(clock(context))
+
+    with :open <- check_closed_for_deadline(gateway_id, event, context),
+         {:ok, request, aggregate} <- load_open_for_deadline(gateway_id, context) do
+      plan_deadline(event, request, aggregate, now, context)
+    end
+  end
+
   defp build(_gateway_id, _event, _context), do: {:terminal, :unknown_event}
+
+  defp check_closed_for_deadline(gateway_id, event, context) do
+    case ClosedRecord.fetch(store(context), gateway_id, 2, clock(context)) do
+      :missing ->
+        :open
+
+      {:ok, %ClosedRecord{pending_publish: true} = pending} ->
+        {:handled, recover_pending_delivery(pending, event, context)}
+
+      {:ok, %ClosedRecord{pending_publish: false}} ->
+        {:handled, :ok}
+
+      {:error, {:malformed_closed_record, _reason} = reason} ->
+        {:terminal, reason}
+
+      {:error, reason} ->
+        {:retry, {:store, reason}}
+    end
+  end
+
+  defp load_open_for_deadline(gateway_id, context) do
+    with {:ok, request} <- fetch_optional_request(gateway_id, context),
+         {:ok, %Aggregate{} = aggregate} <- fetch_optional_aggregate(gateway_id, context) do
+      if Aggregate.delivery_open?(aggregate),
+        do: {:ok, request, aggregate},
+        else: {:handled, :ok}
+    end
+  end
+
+  defp fetch_optional_request(gateway_id, context) do
+    case DlrMap.fetch_request(store(context), gateway_id, clock(context)) do
+      {:ok, request} -> {:ok, request}
+      :missing -> {:handled, :ok}
+      {:error, {:malformed_map, _reason} = reason} -> {:terminal, reason}
+      {:error, reason} -> {:retry, {:store, reason}}
+    end
+  end
+
+  defp fetch_optional_aggregate(gateway_id, context) do
+    case Aggregate.fetch(store(context), gateway_id, clock(context)) do
+      {:ok, aggregate} -> {:ok, aggregate}
+      :missing -> {:handled, :ok}
+      {:error, {:malformed_aggregate, _reason} = reason} -> {:terminal, reason}
+      {:error, reason} -> {:retry, {:store, reason}}
+    end
+  end
+
+  defp plan_deadline(event, request, aggregate, now, context) do
+    deadline_at_ms = aggregate.deadline_at_ms || event.deadline_at_ms
+
+    case Deadline.select_tier(deadline_at_ms - now) do
+      {:wait, _tier, routing_key} ->
+        wakeup = %{
+          routing_key: routing_key,
+          gateway_id: aggregate.gateway_id,
+          deadline_at_ms: deadline_at_ms,
+          hop: event.hop + 1
+        }
+
+        {:handled, publish_wakeup(wakeup, context)}
+
+      :due ->
+        expire_and_plan_deadline(event, request, aggregate, now)
+    end
+  end
+
+  defp expire_and_plan_deadline(event, request, aggregate, now) do
+    {closed_agg, del_result} = Aggregate.expire_delivery(aggregate, now)
+    retention_s = Map.get(request, :closed_retention_s, @default_closed_retention_s)
+    job_deadline_ms = now + max(retention_s, @min_deadline_job_ttl_s) * 1_000
+    scoped_event = Map.merge(event, %{observed_at_ms: now, deadline_ms: job_deadline_ms})
+    jobs = stage_jobs([del_result], scoped_event, request)
+    closure = closure_meta(jobs, request, closed_agg, now)
+    build_stage_plan(scoped_event, request, jobs, nil, closed_agg, closure, nil)
+  end
 
   defp check_closed_delivery(gateway_id, event, context) do
     case ClosedRecord.fetch(store(context), gateway_id, 2, clock(context)) do
@@ -336,11 +422,37 @@ defmodule JasminEx.Dlr.LookupPlan do
            resolve_submit_reverse(event, request, input, aggregate, context) do
       {agg1, acc_result} = Aggregate.record_submit(aggregate, input, now)
       {agg2, del_result} = Aggregate.evaluate_delivery(agg1, now)
+      {agg3, del_result, wakeup} = maybe_schedule_wakeup(agg2, del_result, now)
       jobs = stage_jobs([acc_result, del_result], event, request)
-      closure = closure_meta(jobs, request, agg2, now)
-      build_stage_plan(event, request, jobs, reverse, agg2, closure)
+      closure = closure_meta(jobs, request, agg3, now)
+      build_stage_plan(event, request, jobs, reverse, agg3, closure, wakeup)
     end
   end
+
+  defp maybe_schedule_wakeup(
+         %Aggregate{wakeup_scheduled: false, deadline_at_ms: deadline_at_ms} = agg,
+         :open,
+         now
+       )
+       when is_integer(deadline_at_ms) do
+    case Deadline.select_tier(deadline_at_ms - now) do
+      {:wait, _tier, routing_key} ->
+        wakeup = %{
+          routing_key: routing_key,
+          gateway_id: agg.gateway_id,
+          deadline_at_ms: deadline_at_ms,
+          hop: 1
+        }
+
+        {Aggregate.mark_wakeup_scheduled(agg), :open, wakeup}
+
+      :due ->
+        {closed_agg, del_result} = Aggregate.expire_delivery(agg, now)
+        {closed_agg, del_result, nil}
+    end
+  end
+
+  defp maybe_schedule_wakeup(agg, del_result, _now), do: {agg, del_result, nil}
 
   defp plan_receipt(event, request, aggregate, now) do
     {next_agg, del_result} = Aggregate.record_receipt(aggregate, receipt_input(event), now)
@@ -417,13 +529,13 @@ defmodule JasminEx.Dlr.LookupPlan do
     end
   end
 
-  defp build_stage_plan(event, request, jobs, reverse, next_agg, closure) do
+  defp build_stage_plan(event, request, jobs, reverse, next_agg, closure, wakeup) do
     cleanup = if Aggregate.all_closed?(next_agg), do: {:request, request.gateway_id}, else: nil
     agg_to_persist = if cleanup == nil, do: next_agg, else: nil
-    {:ok, assemble_plan(event, jobs, reverse, cleanup, closure), agg_to_persist}
+    {:ok, assemble_plan(event, jobs, reverse, cleanup, closure, wakeup), agg_to_persist}
   end
 
-  defp assemble_plan(event, jobs, reverse, cleanup, closure) do
+  defp assemble_plan(event, jobs, reverse, cleanup, closure, wakeup \\ nil) do
     {primary, extras} = split_jobs(jobs)
 
     %{
@@ -437,6 +549,7 @@ defmodule JasminEx.Dlr.LookupPlan do
     }
     |> maybe_put_extra_jobs(extras)
     |> maybe_put_closure(closure)
+    |> maybe_put_wakeup(wakeup)
   end
 
   defp maybe_put_extra_jobs(plan, []), do: plan
@@ -444,6 +557,9 @@ defmodule JasminEx.Dlr.LookupPlan do
 
   defp maybe_put_closure(plan, nil), do: plan
   defp maybe_put_closure(plan, closure), do: Map.put(plan, :closure, closure)
+
+  defp maybe_put_wakeup(plan, nil), do: plan
+  defp maybe_put_wakeup(plan, wakeup), do: Map.put(plan, :wakeup, wakeup)
 
   defp split_jobs([]), do: {nil, []}
   defp split_jobs([single]), do: {single, []}
@@ -600,12 +716,37 @@ defmodule JasminEx.Dlr.LookupPlan do
   end
 
   defp publish_and_advance(plan, context) do
-    with :ok <- publish_and_shrink_jobs(plan, context),
+    with :ok <- publish_wakeup(Map.get(plan, :wakeup), context),
+         :ok <- publish_and_shrink_jobs(plan, context),
          :ok <- expire_plan_reverses(plan, context),
          {:ok, forwarded} <- mark(plan, :forwarded, context) do
       execute(forwarded, context)
     else
       :retry -> :retry
+    end
+  end
+
+  defp publish_wakeup(nil, _context), do: :ok
+
+  defp publish_wakeup(wakeup, context) do
+    case Keyword.get(context, :deadline_publisher) do
+      nil ->
+        :ok
+
+      publisher when is_function(publisher, 2) ->
+        event = %{
+          kind: :deadline,
+          gateway_id: wakeup.gateway_id,
+          deadline_at_ms: wakeup.deadline_at_ms,
+          hop: wakeup.hop
+        }
+
+        with {:ok, payload} <- Event.encode(event),
+             :ok <- publisher.(wakeup.routing_key, payload) do
+          :ok
+        else
+          _other -> :retry
+        end
     end
   end
 
@@ -830,6 +971,17 @@ defmodule JasminEx.Dlr.LookupPlan do
     })
   end
 
+  defp maybe_encode_wakeup(payload, nil), do: payload
+
+  defp maybe_encode_wakeup(payload, wakeup) when is_map(wakeup) do
+    Map.put(payload, "wakeup", %{
+      "routing_key" => wakeup.routing_key,
+      "gateway_id" => wakeup.gateway_id,
+      "deadline_at_ms" => wakeup.deadline_at_ms,
+      "hop" => wakeup.hop
+    })
+  end
+
   defp encode_job(nil), do: :null
 
   defp encode_job(job) do
@@ -866,6 +1018,7 @@ defmodule JasminEx.Dlr.LookupPlan do
          {:ok, job} <- decode_job(map["job"]),
          {:ok, extra_jobs} <- decode_extra_jobs(map["extra_jobs"]),
          {:ok, closure} <- decode_closure(map["closure"]),
+         {:ok, wakeup} <- decode_wakeup(map["wakeup"]),
          {:ok, reverse} <- decode_reverse(map["reverse"]),
          {:ok, cleanup} <- decode_cleanup(map["cleanup"]),
          event_id when is_binary(event_id) and event_id != "" <- map["event_id"],
@@ -882,12 +1035,34 @@ defmodule JasminEx.Dlr.LookupPlan do
         }
         |> maybe_put_extra_jobs(extra_jobs)
         |> maybe_put_closure(closure)
+        |> maybe_put_wakeup(wakeup)
 
       with :ok <- validate(plan), do: {:ok, plan}
     else
       _other -> {:error, :invalid_plan}
     end
   end
+
+  defp decode_wakeup(nil), do: {:ok, nil}
+
+  defp decode_wakeup(%{
+         "routing_key" => routing_key,
+         "gateway_id" => gateway_id,
+         "deadline_at_ms" => deadline_at_ms,
+         "hop" => hop
+       })
+       when is_binary(routing_key) and routing_key != "" and is_binary(gateway_id) and
+              gateway_id != "" and is_integer(deadline_at_ms) and is_integer(hop) and hop > 0 do
+    {:ok,
+     %{
+       routing_key: routing_key,
+       gateway_id: gateway_id,
+       deadline_at_ms: deadline_at_ms,
+       hop: hop
+     }}
+  end
+
+  defp decode_wakeup(_other), do: {:error, :invalid_plan}
 
   defp decode_closure(nil), do: {:ok, nil}
 

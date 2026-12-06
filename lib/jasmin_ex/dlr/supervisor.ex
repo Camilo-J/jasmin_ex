@@ -184,6 +184,12 @@ defmodule JasminEx.Dlr.Readiness do
       end
     end
 
+    publish_deadline = fn routing_key, payload ->
+      with {module, context} <- publisher do
+        module.publish(context, routing_key, payload)
+      end
+    end
+
     client =
       case Keyword.fetch!(opts, :http_client) do
         {JasminEx.Dlr.HttpClient.Mint, client_opts} ->
@@ -203,7 +209,14 @@ defmodule JasminEx.Dlr.Readiness do
          additional_attempts: opts[:config].lookup_additional_attempts,
          queue: names.lookup,
          connection_server: opts[:connection_server],
-         processor: {LookupPlan, :process, [store: store, clock: clock, publisher: publish_job]}
+         processor:
+           {LookupPlan, :process,
+            [
+              store: store,
+              clock: clock,
+              publisher: publish_job,
+              deadline_publisher: publish_deadline
+            ]}
        ]},
       {Worker,
        [
