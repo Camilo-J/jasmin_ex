@@ -77,6 +77,8 @@ defmodule JasminEx.HttpApi.Router do
           :concat,
           :max_segments,
           :concat_reference,
+          :concat_reference_ttl_ms,
+          :concat_reference_clock,
           :dlr_store,
           :dlr_config,
           :dlr_clock

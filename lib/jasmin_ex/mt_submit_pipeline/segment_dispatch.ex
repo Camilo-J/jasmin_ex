@@ -10,22 +10,44 @@ defmodule JasminEx.MtSubmitPipeline.SegmentDispatch do
 
   @spec run(GenServer.server(), term(), term(), term()) ::
           {:ok, binary()} | {:ok, :duplicate} | {:error, atom()}
-  def run(router, queue, %Admission{bill: %Bill{} = bill} = admission, envelopes)
-      when is_list(envelopes) do
-    with {:ok, children} <- plan_children(bill, envelopes) do
-      admit_and_publish(router, queue, admission, bill.bill_id, children, envelopes)
+  def run(router, queue, admission, envelopes) do
+    case run_detailed(router, queue, admission, envelopes) do
+      {:error, _stage, reason} -> {:error, reason}
+      other -> other
     end
   end
 
-  def run(_router, _queue, _admission, _envelopes), do: {:error, :invalid_dispatch}
+  @spec run_detailed(GenServer.server(), term(), term(), term()) ::
+          {:ok, binary()}
+          | {:ok, :duplicate}
+          | {:error, :pre_publish | :post_publish, atom()}
+  def run_detailed(router, queue, %Admission{bill: %Bill{} = bill} = admission, envelopes)
+      when is_list(envelopes) do
+    case plan_children(bill, envelopes) do
+      {:ok, children} ->
+        admit_and_publish(router, queue, admission, bill.bill_id, children, envelopes)
+
+      {:error, reason} ->
+        {:error, :pre_publish, reason}
+    end
+  end
+
+  def run_detailed(_router, _queue, _admission, _envelopes),
+    do: {:error, :pre_publish, :invalid_dispatch}
 
   defp admit_and_publish(router, queue, admission, bill_id, children, envelopes) do
     case call(fn -> Routing.admit_segments_with_dispatch(router, admission, children) end) do
       {:ok, _reservation, generation} ->
-        publish_all(router, queue, bill_id, generation, envelopes)
+        case publish_all(router, queue, bill_id, generation, envelopes) do
+          {:ok, _result} = ok -> ok
+          {:error, reason} -> {:error, :post_publish, reason}
+        end
 
-      other ->
-        other
+      {:ok, :duplicate} ->
+        {:ok, :duplicate}
+
+      {:error, reason} ->
+        {:error, :pre_publish, reason}
     end
   end
 

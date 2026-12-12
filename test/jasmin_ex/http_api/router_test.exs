@@ -11,6 +11,7 @@ defmodule JasminEx.HttpApi.RouterTest do
   alias JasminEx.HttpApi.Metrics
   alias JasminEx.HttpApi.Router
   alias JasminEx.MtSubmitPipeline.ConcatReference
+  alias JasminEx.MtSubmitPipeline.ConcatReference.Memory, as: ConcatReferenceMemory
   alias JasminEx.Routing
   alias JasminEx.Routing.Config
   alias JasminEx.Routing.ConnectorRef
@@ -800,6 +801,67 @@ defmodule JasminEx.HttpApi.RouterTest do
         assert line =~ ~r/^jasmin_http_requests_total\{endpoint="[a-z]+",status="\d+"\} \d+$/
       end)
     end
+    test "multipart reference exhaustion returns 429 and allocator outage returns 503", %{
+      tmp_dir: tmp_dir
+    } do
+      {:ok, mem} = ConcatReferenceMemory.start_link(name: nil)
+      store = ConcatReferenceMemory.store(mem)
+      clock = fn -> 1_000_000 end
+
+      for _ <- 1..255 do
+        assert {:ok, _lease} =
+                 ConcatReference.allocate(store, "21200000", ttl_ms: 3_600_000, clock: clock)
+      end
+
+      env =
+        start_http(tmp_dir,
+          concat_reference: store,
+          concat_reference_clock: clock,
+          balance_minor: 5_000,
+          submit_quota: 20
+        )
+
+      long_fields = Map.put(send_fields(), "content", String.duplicate("a", 255))
+      exhausted_conn = request(env, :post, "/send", long_fields)
+      assert_error(exhausted_conn, 429, :concat_reference_exhausted)
+      assert_no_submit(env)
+
+      unavailable_env = %{env | opts: Map.put(env.opts, :concat_reference, nil)}
+      unavailable_conn = request(unavailable_env, :post, "/send", long_fields)
+      assert_error(unavailable_conn, 503, :concat_reference_unavailable)
+      assert_no_submit(unavailable_env)
+    end
+
+    test "pre-dispatch balance rejection releases the multipart reference lease", %{
+      tmp_dir: tmp_dir
+    } do
+      {:ok, mem} = ConcatReferenceMemory.start_link(name: nil)
+      store = ConcatReferenceMemory.store(mem)
+      clock = fn -> 1_000_000 end
+
+      env =
+        start_http(tmp_dir,
+          concat_reference: store,
+          concat_reference_clock: clock,
+          balance_minor: 50,
+          submit_quota: 500
+        )
+
+      long_fields = Map.put(send_fields(), "content", String.duplicate("a", 255))
+
+      for i <- 1..260 do
+        conn =
+          conn(:post, "/send", URI.encode_query(long_fields))
+          |> put_req_header("content-type", "application/x-www-form-urlencoded")
+          |> Router.call(Map.put(env.opts, :id_fun, fn -> "mid-rej-#{i}" end))
+
+        assert_error(conn, 503, :non_ok)
+      end
+
+      # All 255 references remain available for a real allocation
+      assert {:ok, _lease} =
+               ConcatReference.allocate(store, "21200000", ttl_ms: 3_600_000, clock: clock)
+    end
   end
 
   defp start_http(tmp_dir, opts \\ []) do
@@ -849,7 +911,17 @@ defmodule JasminEx.HttpApi.RouterTest do
       end
 
     {:ok, metrics} = Metrics.start_link()
-    {:ok, concat_reference} = ConcatReference.start_link(name: nil)
+
+    concat_reference =
+      case Keyword.fetch(opts, :concat_reference) do
+        {:ok, store} ->
+          store
+
+        :error ->
+          {:ok, pid} = ConcatReferenceMemory.start_link(name: nil)
+          ConcatReferenceMemory.store(pid)
+      end
+
     id = Keyword.get(opts, :id, "mid-http")
 
     router_opts = %{
@@ -860,7 +932,16 @@ defmodule JasminEx.HttpApi.RouterTest do
       concat_reference: concat_reference
     }
 
-    router_opts = Map.merge(router_opts, Map.take(Map.new(opts), [:concat, :max_segments]))
+    router_opts =
+      Map.merge(
+        router_opts,
+        Map.take(Map.new(opts), [
+          :concat,
+          :max_segments,
+          :concat_reference_ttl_ms,
+          :concat_reference_clock
+        ])
+      )
 
     router_opts =
       case Keyword.get(opts, :dlr, :off) do
@@ -933,7 +1014,6 @@ defmodule JasminEx.HttpApi.RouterTest do
             {_flags,
              [
                _metrics,
-               _concat_reference,
                %{start: {Bandit, :start_link, [[{:plug, {_router, plug_opts}} | _]]}}
              ]}} = JasminEx.HttpApi.Supervisor.init(supervisor_opts)
 

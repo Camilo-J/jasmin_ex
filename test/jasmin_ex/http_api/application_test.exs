@@ -4,6 +4,7 @@ defmodule JasminEx.HttpApi.ApplicationTest do
   alias JasminEx.Application
   alias JasminEx.Dlr.Config, as: DlrConfig
   alias JasminEx.HttpApi.Supervisor, as: HttpSupervisor
+  alias JasminEx.MtSubmitPipeline.ConcatReference.Redix, as: ConcatReferenceRedix
   alias JasminEx.Smpp.ConnectorSupervisor
   alias JasminEx.Smpp.Server.Supervisor, as: ServerSupervisor
   alias JasminEx.StateStore.Connection
@@ -20,7 +21,13 @@ defmodule JasminEx.HttpApi.ApplicationTest do
       Application.children(
         smpp_connectors: [%{name: :connector}],
         smpp_server: [enabled: true, port: 2775],
-        http_api: [enabled: true, port: 0, concat: :sar, max_segments: 3]
+        http_api: [
+          enabled: true,
+          port: 0,
+          concat: :sar,
+          max_segments: 3,
+          concat_reference_ttl_s: 120
+        ]
       )
 
     assert [
@@ -36,20 +43,21 @@ defmodule JasminEx.HttpApi.ApplicationTest do
     assert opts[:config].host == {127, 0, 0, 1}
     assert opts[:config].concat == :sar
     assert opts[:config].max_segments == 3
+    assert opts[:config].concat_reference_ttl_s == 120
     assert opts[:router] == JasminEx.Routing.Router
 
     assert {:ok,
             {_flags,
              [
                _metrics,
-               _concat_reference,
                %{start: {Bandit, :start_link, [[{:plug, {_router, plug_opts}} | _]]}}
              ]}} = HttpSupervisor.init(opts)
 
     assert plug_opts.concat == :sar
     assert plug_opts.max_segments == 3
+    assert plug_opts.concat_reference_ttl_ms == 120_000
     assert plug_opts.pipeline == JasminEx.MtSubmitPipeline
-    assert plug_opts.concat_reference == JasminEx.MtSubmitPipeline.ConcatReference
+    assert {ConcatReferenceRedix, %{connection: Connection}} = plug_opts.concat_reference
 
     assert [
              %{id: Connection},
@@ -58,6 +66,8 @@ defmodule JasminEx.HttpApi.ApplicationTest do
            ] = Application.children(http_api: [enabled: true, port: 1401])
 
     assert no_smpp[:config].port == 1401
+    assert no_smpp[:config].concat_reference_ttl_s == 3_600
+    assert {ConcatReferenceRedix, %{connection: Connection}} = no_smpp[:concat_reference]
     refute Keyword.has_key?(no_smpp, :dlr_store)
     refute Keyword.has_key?(no_smpp, :dlr_config)
   end
@@ -70,6 +80,18 @@ defmodule JasminEx.HttpApi.ApplicationTest do
     assert_raise ArgumentError, "HTTP API max_segments must be an integer from 1 to 5", fn ->
       Application.children(http_api: [enabled: true, max_segments: 6])
     end
+
+    assert_raise ArgumentError,
+                 "HTTP API concat_reference_ttl_s must be a positive integer",
+                 fn ->
+                   Application.children(http_api: [enabled: true, concat_reference_ttl_s: 0])
+                 end
+
+    assert_raise ArgumentError,
+                 "HTTP API concat_reference_ttl_s must be a positive integer",
+                 fn ->
+                   Application.children(http_api: [enabled: true, concat_reference_ttl_s: "60"])
+                 end
   end
 
   test "passes enabled DLR store and config dependencies to HTTP API" do

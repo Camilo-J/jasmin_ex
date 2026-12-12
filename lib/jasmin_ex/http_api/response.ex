@@ -26,6 +26,8 @@ defmodule JasminEx.HttpApi.Response do
     insufficient_quota: 402,
     no_route: 404,
     unsupported_media_type: 415,
+    concat_reference_exhausted: 429,
+    concat_reference_unavailable: 503,
     missing_publisher: 503,
     dlr_unavailable: 503,
     non_ok: 503,

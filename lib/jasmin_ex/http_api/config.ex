@@ -5,7 +5,8 @@ defmodule JasminEx.HttpApi.Config do
             host: {127, 0, 0, 1},
             port: 1401,
             concat: :udh,
-            max_segments: 5
+            max_segments: 5,
+            concat_reference_ttl_s: 3_600
 
   def new(opts \\ [])
 
@@ -19,7 +20,9 @@ defmodule JasminEx.HttpApi.Config do
       host: Keyword.get(opts, :host, {127, 0, 0, 1}),
       port: Keyword.get(opts, :port, 1401),
       concat: concat!(Keyword.get(opts, :concat, :udh)),
-      max_segments: max_segments!(Keyword.get(opts, :max_segments, 5))
+      max_segments: max_segments!(Keyword.get(opts, :max_segments, 5)),
+      concat_reference_ttl_s:
+        concat_reference_ttl_s!(Keyword.get(opts, :concat_reference_ttl_s, 3_600))
     }
   end
 
@@ -33,4 +36,9 @@ defmodule JasminEx.HttpApi.Config do
 
   defp max_segments!(_max_segments),
     do: raise(ArgumentError, "HTTP API max_segments must be an integer from 1 to 5")
+
+  defp concat_reference_ttl_s!(ttl_s) when is_integer(ttl_s) and ttl_s > 0, do: ttl_s
+
+  defp concat_reference_ttl_s!(_ttl_s),
+    do: raise(ArgumentError, "HTTP API concat_reference_ttl_s must be a positive integer")
 end

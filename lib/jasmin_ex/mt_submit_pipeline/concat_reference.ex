@@ -28,25 +28,6 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReference do
   @spec default_ttl_ms() :: pos_integer()
   def default_ttl_ms, do: @default_ttl_ms
 
-  @doc false
-  def child_spec(opts) do
-    %{
-      id: Keyword.get(opts, :name, __MODULE__),
-      start: {__MODULE__, :start_link, [opts]}
-    }
-  end
-
-  @doc false
-  def start_link(opts), do: JasminEx.MtSubmitPipeline.ConcatReference.Memory.start_link(opts)
-
-  @doc false
-  def next(server) do
-    case allocate({JasminEx.MtSubmitPipeline.ConcatReference.Memory, server}, "__legacy__") do
-      {:ok, %Lease{reference: reference}} -> {:ok, reference}
-      {:error, _reason} -> {:error, :unavailable}
-    end
-  end
-
   @spec allocate(store() | term(), String.t(), keyword()) ::
           {:ok, Lease.t()} | {:error, allocate_error()}
   def allocate(store, domain, opts \\ [])
