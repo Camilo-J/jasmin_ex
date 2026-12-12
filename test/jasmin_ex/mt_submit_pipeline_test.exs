@@ -451,6 +451,13 @@ defmodule JasminEx.MtSubmitPipelineTest do
                  |> Map.put(:reference_allocator, fn -> {:error, :unavailable} end)
                )
 
+      assert {:error, {:bill, :concat_reference_exhausted}} =
+               MtSubmitPipeline.submit(
+                 Map.put(valid_input(), :content, String.duplicate("a", 255)),
+                 opts(router, queue, "mid-callback-exhausted")
+                 |> Map.put(:reference_allocator, fn -> {:error, :exhausted} end)
+               )
+
       assert FakeQueue.envelopes(queue) == []
       assert Routing.snapshot(router) == before
     end

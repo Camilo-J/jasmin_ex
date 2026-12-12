@@ -21,8 +21,8 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReference.Redix do
   local expires_at_str = ARGV[3]
   local owner_id = ARGV[4]
 
-  local cursor = tonumber(redis.call('HGET', key, 'cursor')) or 0
-  if cursor < 0 or cursor > 255 then
+  local cursor = tonumber(redis.call('HGET', key, 'cursor'))
+  if not cursor or not (cursor >= 0 and cursor <= 255) or math.floor(cursor) ~= cursor then
     cursor = 0
   end
 
@@ -36,7 +36,8 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReference.Redix do
     end
 
     local sep = string.find(entry, ':', 1, true)
-    local entry_exp = sep and tonumber(string.sub(entry, 1, sep - 1)) or nil
+    local exp_str = sep and string.sub(entry, 1, sep - 1) or nil
+    local entry_exp = exp_str and string.match(exp_str, '^%-?%d+$') and tonumber(exp_str) or nil
     if entry_exp and entry_exp <= now_ms then
       chosen = candidate
       break

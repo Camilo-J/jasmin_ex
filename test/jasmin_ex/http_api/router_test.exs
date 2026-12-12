@@ -801,6 +801,7 @@ defmodule JasminEx.HttpApi.RouterTest do
         assert line =~ ~r/^jasmin_http_requests_total\{endpoint="[a-z]+",status="\d+"\} \d+$/
       end)
     end
+
     test "multipart reference exhaustion returns 429 and allocator outage returns 503", %{
       tmp_dir: tmp_dir
     } do
@@ -825,6 +826,11 @@ defmodule JasminEx.HttpApi.RouterTest do
       exhausted_conn = request(env, :post, "/send", long_fields)
       assert_error(exhausted_conn, 429, :concat_reference_exhausted)
       assert_no_submit(env)
+
+      metrics_conn = request(env, :get, "/metrics")
+
+      assert metrics_conn.resp_body =~
+               ~s(jasmin_http_requests_total{endpoint="send",status="429"} 1)
 
       unavailable_env = %{env | opts: Map.put(env.opts, :concat_reference, nil)}
       unavailable_conn = request(unavailable_env, :post, "/send", long_fields)

@@ -157,16 +157,31 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReferenceIntegrationTest do
     assert :released = ConcatReference.release(store, lease_new)
   end
 
-  test "treats corrupted hash entries as fail-closed instead of silently reusing them", %{
-    harness: harness
-  } do
+  test "treats corrupted hash entries and malformed cursors as fail-closed instead of silently reusing them",
+       %{harness: harness} do
     {RedixAllocator, ctx} = store = concat_store(harness)
     physical_key = Key.encode(ctx.key_namespace, "concat_ref:v1:+549117777")
 
-    assert {:ok, 1} =
-             Redix.command(ctx.connection, ["HSET", physical_key, "1", "corrupted-no-expiry"])
+    assert {:ok, 3} =
+             Redix.command(ctx.connection, [
+               "HSET",
+               physical_key,
+               "1",
+               "corrupted-no-expiry",
+               "2",
+               "-inf:bad",
+               "cursor",
+               "1.5"
+             ])
 
-    assert {:ok, %Lease{reference: 2}} =
+    # Fractional cursor resets safely to 0, skips corrupted "1" and "-inf" "2", allocates 3
+    assert {:ok, %Lease{reference: 3}} =
+             ConcatReference.allocate(store, "+549117777", ttl_ms: 60_000)
+
+    # NaN cursor also resets safely instead of wedging or duplicating active slot 3
+    assert {:ok, 0} = Redix.command(ctx.connection, ["HSET", physical_key, "cursor", "nan"])
+
+    assert {:ok, %Lease{reference: 4}} =
              ConcatReference.allocate(store, "+549117777", ttl_ms: 60_000)
   end
 

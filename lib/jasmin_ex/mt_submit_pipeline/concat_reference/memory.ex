@@ -67,7 +67,11 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReference.Memory do
   end
 
   @impl GenServer
-  def handle_call({:release, %Lease{domain: domain, reference: ref, owner_id: owner_id}}, _from, state) do
+  def handle_call(
+        {:release, %Lease{domain: domain, reference: ref, owner_id: owner_id}},
+        _from,
+        state
+      ) do
     case get_in(state, [:domains, domain, :leases, ref]) do
       {_expires_at_ms, ^owner_id} ->
         updated_state =

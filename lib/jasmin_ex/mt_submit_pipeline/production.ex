@@ -190,10 +190,8 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     {:error, reason}
   end
 
-  defp after_multipart_dispatch({:error, :post_publish, reason}, message, opts) do
-    if reason not in [:non_ok, :uncertain], do: _ = delete_dlr(message, opts)
-    {:error, reason}
-  end
+  defp after_multipart_dispatch({:error, :post_publish, reason}, _message, _opts),
+    do: {:error, reason}
 
   defp dispatch_registered(message, router, queue, opts, envelope) do
     case register_dlr(message, opts) do
