@@ -2,13 +2,31 @@
 
 `JasminEx.MtSubmitPipeline.Segmentation.plan/3` plans already-encoded SMS bytes without transport, randomness, billing, or queue side effects. HTTP `/send` activates multipart only when the encoded payload exceeds 254 octets. Payloads at or below 254 octets retain the legacy single-message path, including DLR handling and its existing envelope bytes. This compatibility boundary does not promise that one over-the-air SMS can carry 254 octets.
 
-When the HTTP API is configured, the server-only `concat` setting accepts `:udh` (default) or `:sar`, and `max_segments` accepts an integer from `1` to `5` (default `5`). These values are validated while assembling the HTTP runtime and passed to its pipeline options. `/send` accepts neither setting, a multipart reference, nor any other client override. A payload requiring more than the configured maximum fails before billing or queue publication.
+When the HTTP API is configured, the server-only `concat` setting accepts `:udh` (default) or `:sar`, `max_segments` accepts an integer from `1` to `5` (default `5`), and `concat_reference_ttl_s` accepts a positive integer lease lifetime in seconds (default `3600`). These values are validated while assembling the HTTP runtime and passed to its pipeline options. `/send` accepts none of these settings, no multipart reference, and no other client override. A payload requiring more than the configured maximum fails before billing or queue publication.
 
 ## HTTP multipart activation
 
-For multipart requests, the HTTP runtime plans the encoded payload, allocates one reference from a shared supervised process, creates v3 child envelopes, and uses the durable segment-dispatch driver for atomic admission, sequential broker publication, and stop-first compensation. A successful HTTP response means every child queue publication confirmed; it does **not** mean the SMSC or handset accepted or delivered the message.
+For multipart requests, the HTTP runtime plans the encoded payload, allocates a durable reference lease for the destination `to`, creates v3 child envelopes, and uses the durable segment-dispatch driver for atomic admission, sequential broker publication, and stop-first compensation. A successful HTTP response means every child queue publication confirmed; it does **not** mean the SMSC or handset accepted or delivered the message.
 
-UDH children prepend the six-octet `<<5, 0, 3, reference, count, index>>` header and set UDHI (`esm_class: 0x40`). SAR children leave the encoded payload untouched and carry a complete SAR TLV trio; the shared effective reference is still `1..255` and is encoded in SAR's 16-bit reference field. The process-local allocator is shared by UDH and SAR, cycles from 1 through 255, and resets on process restart. It makes no durable reservation or collision-free guarantee; durable collision-aware allocation is tracked in [issue #120](https://github.com/Camilo-J/jasmin_ex/issues/120).
+UDH children prepend the six-octet `<<5, 0, 3, reference, count, index>>` header and set UDHI (`esm_class: 0x40`). SAR children leave the encoded payload untouched and carry a complete SAR TLV trio; the shared effective reference remains `1..255` (preserving Jasmin T5 parity) and is encoded in SAR's 16-bit reference field.
+
+## Durable multipart reference allocation
+
+`JasminEx.MtSubmitPipeline.ConcatReference` replaces the in-memory counter with a destination-scoped, lease-backed allocator stored in Valkey (`JasminEx.MtSubmitPipeline.ConcatReference.Redix`), with an in-memory adapter (`JasminEx.MtSubmitPipeline.ConcatReference.Memory`) reserved for unit tests.
+
+| Concern | Contract |
+| --- | --- |
+| Collision domain | Destination address `to`, `1..255` per destination (shared across UDH and SAR). Independent of `from` and `connector_id` to protect against SMSC sender-ID rewriting and multi-connector routing to the same handset. |
+| Durability & atomicity | One namespaced Valkey hash per destination (`concat_ref:v1:<to>`) storing `cursor` and active `<ref> -> <expires_at_ms>:<owner_id>` leases. Allocation and owner-checked release run as atomic single-key Lua scripts with non-shrinking `PEXPIRE`. No Elixir RAM fallback is used during Valkey outages. |
+| Lease lifetime & rotation | Configurable `concat_reference_ttl_s` (default `3600` = 1 hour). A rotating cursor skips active and malformed entries and reuses expired slots only at or after `expires_at_ms`. |
+| Early release criterion | Owner-checked atomic release runs **only** on confirmed pre-publish failures (billing/admission/DLR registration/envelope errors before `publish_all` starts) or duplicate `bill_id` responses. Once segment publication starts (queued, `:non_ok`, `:uncertain`, or mid-publish router failure), the lease stays held until TTL expiry. Decoupled from DLR callbacks. |
+| Fail-closed errors | All 255 references active for `to` → `:concat_reference_exhausted` (`HTTP 429`). Valkey unreachable, timed out, ambiguous, or malformed → `:concat_reference_unavailable` (`HTTP 503`). |
+
+### Boundaries and non-guarantees
+
+- **Valkey durability**: Process-restart recovery across Valkey restarts requires Valkey persistence (AOF/RDB) configured on the Valkey deployment; a volatile Valkey instance loses active leases if Valkey itself restarts.
+- **No network or handset delivery guarantee**: SMSC acceptance (`submit_sm_resp`) does not prove handset receipt or reassembly, and carriers may hold queued segments longer than `concat_reference_ttl_s` (or emit premature `DELIVRD` receipts). The TTL is an explicit, configurable risk-bounding window rather than an exactly-once or handset-delivery guarantee.
+- **Unresolved operational choices**: Tuning `concat_reference_ttl_s` beyond 1 hour (e.g., toward 24-hour SMSC validity periods) trades longer per-destination slot occupancy against offline-handset protection and remains operator-configured.
 
 Multipart requests with enabled DLR are accepted and aggregated under the
 [unified JSON DLR contract](dlr-handling.md#unified-dlr-contract). Each child
