@@ -14,7 +14,7 @@ defmodule JasminEx.HttpApi.SubmitEncodingPathTest do
   alias JasminEx.HttpApi.Metrics
   alias JasminEx.HttpApi.Router
   alias JasminEx.Messaging.Envelope
-  alias JasminEx.MtSubmitPipeline.ConcatReference
+  alias JasminEx.MtSubmitPipeline.ConcatReference.Memory, as: ConcatReferenceMemory
   alias JasminEx.Routing
   alias JasminEx.Routing.Config
   alias JasminEx.Routing.ConnectorRef
@@ -436,7 +436,8 @@ defmodule JasminEx.HttpApi.SubmitEncodingPathTest do
       )
 
     queue = FakeQueue.start(:ok)
-    {:ok, concat_reference} = ConcatReference.start_link(name: nil)
+    {:ok, concat_reference_pid} = ConcatReferenceMemory.start_link(name: nil)
+    concat_reference = ConcatReferenceMemory.store(concat_reference_pid)
     {:ok, metrics} = Metrics.start_link()
 
     router_opts = %{

@@ -13,6 +13,7 @@ defmodule JasminEx.Application do
   alias JasminEx.Messaging.RabbitMQ.Connection, as: MessagingConnection
   alias JasminEx.Messaging.RabbitMQ.Supervisor, as: MessagingSupervisor
   alias JasminEx.Messaging.RabbitMQ.TopicPublisher
+  alias JasminEx.MtSubmitPipeline.ConcatReference.Redix, as: ConcatReferenceRedix
   alias JasminEx.Routing.Config, as: RoutingConfig
   alias JasminEx.Routing.Router
   alias JasminEx.Smpp.ConnectorSupervisor
@@ -34,7 +35,7 @@ defmodule JasminEx.Application do
       dlr_children(dlr_options) ++
       smpp_children(config, dlr_options) ++
       smpp_server_children(config) ++
-      http_api_children(config, dlr_options)
+      http_api_children(config, state_store_config, dlr_options)
   end
 
   @impl true
@@ -247,7 +248,7 @@ defmodule JasminEx.Application do
     end
   end
 
-  defp http_api_children(config, dlr_options) do
+  defp http_api_children(config, state_store_config, dlr_options) do
     options = Keyword.get(config, :http_api, [])
     http = HttpApi.Config.new(options)
 
@@ -258,7 +259,13 @@ defmodule JasminEx.Application do
            config: http,
            router: Keyword.get(options, :router, Router),
            queue: Keyword.get(options, :queue),
-           pipeline: Keyword.get(options, :pipeline, JasminEx.MtSubmitPipeline)
+           pipeline: Keyword.get(options, :pipeline, JasminEx.MtSubmitPipeline),
+           concat_reference:
+             Keyword.get(
+               options,
+               :concat_reference,
+               ConcatReferenceRedix.store(state_store_config)
+             )
          ] ++ http_dlr_dependencies(dlr_options)}
       ]
     else

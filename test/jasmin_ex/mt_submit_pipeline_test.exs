@@ -7,6 +7,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
   alias JasminEx.Messaging.Envelope
   alias JasminEx.MtSubmitPipeline
   alias JasminEx.MtSubmitPipeline.ConcatReference
+  alias JasminEx.MtSubmitPipeline.ConcatReference.Memory, as: ConcatReferenceMemory
   alias JasminEx.MtSubmitPipeline.Production
   alias JasminEx.Routing
   alias JasminEx.Routing.Config
@@ -450,6 +451,13 @@ defmodule JasminEx.MtSubmitPipelineTest do
                  |> Map.put(:reference_allocator, fn -> {:error, :unavailable} end)
                )
 
+      assert {:error, {:bill, :concat_reference_exhausted}} =
+               MtSubmitPipeline.submit(
+                 Map.put(valid_input(), :content, String.duplicate("a", 255)),
+                 opts(router, queue, "mid-callback-exhausted")
+                 |> Map.put(:reference_allocator, fn -> {:error, :exhausted} end)
+               )
+
       assert FakeQueue.envelopes(queue) == []
       assert Routing.snapshot(router) == before
     end
@@ -530,7 +538,8 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
     test "one allocator sequences UDH and SAR multipart references", %{tmp_dir: tmp_dir} do
       {router, queue} = start_pipeline(tmp_dir, submit_quota: 5)
-      {:ok, allocator} = ConcatReference.start_link(name: nil)
+      {:ok, allocator_pid} = ConcatReferenceMemory.start_link(name: nil)
+      allocator = ConcatReferenceMemory.store(allocator_pid)
       input = Map.put(valid_input(), :content, String.duplicate("a", 255))
 
       assert {:ok, "mid-udh"} =
@@ -552,6 +561,123 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
       assert {:ok, [{:sar_msg_ref_num, 2} | _rest]} =
                Tlv.decode(sar_first.submit_sm.optional_parameters)
+    end
+
+    test "exhausted destination fails closed while other destinations keep allocating", %{
+      tmp_dir: tmp_dir
+    } do
+      {router, queue} = start_pipeline(tmp_dir, submit_quota: 5)
+      {:ok, allocator_pid} = ConcatReferenceMemory.start_link(name: nil)
+      allocator = ConcatReferenceMemory.store(allocator_pid)
+      clock = fn -> 1_000_000 end
+
+      for _ <- 1..255 do
+        assert {:ok, _} =
+                 ConcatReference.allocate(allocator, "21200000", ttl_ms: 60_000, clock: clock)
+      end
+
+      input = Map.put(valid_input(), :content, String.duplicate("a", 255))
+      before = Routing.snapshot(router)
+
+      assert {:error, {:bill, :concat_reference_exhausted}} =
+               MtSubmitPipeline.submit(
+                 input,
+                 opts(router, queue, "mid-exhausted")
+                 |> Map.merge(%{
+                   concat_reference: allocator,
+                   concat_reference_ttl_ms: 60_000,
+                   concat_reference_clock: clock
+                 })
+               )
+
+      assert FakeQueue.envelopes(queue) == []
+      assert Routing.snapshot(router) == before
+
+      # Another destination is completely independent
+      assert {:ok, %{reference: 1}} =
+               ConcatReference.allocate(allocator, "21299999", ttl_ms: 60_000, clock: clock)
+    end
+
+    test "post-publish uncertain or partial failure retains the multipart lease until TTL expiry",
+         %{tmp_dir: tmp_dir} do
+      {router, _queue} = start_pipeline(tmp_dir, submit_quota: 10)
+      {:ok, allocator_pid} = ConcatReferenceMemory.start_link(name: nil)
+      allocator = ConcatReferenceMemory.store(allocator_pid)
+      {:ok, clock_agent} = Agent.start_link(fn -> 1_000_000 end)
+      clock = fn -> Agent.get(clock_agent, & &1) end
+
+      queue = ScriptedQueue.start([:ok, {:error, :timeout}])
+      input = Map.put(valid_input(), :content, String.duplicate("a", 255))
+
+      assert {:error, {:dispatch, :uncertain}} =
+               MtSubmitPipeline.submit(
+                 input,
+                 opts(router, {ScriptedQueue, queue}, "mid-uncertain-lease")
+                 |> Map.merge(%{
+                   queue: {ScriptedQueue, queue},
+                   concat_reference: allocator,
+                   concat_reference_ttl_ms: 60_000,
+                   concat_reference_clock: clock
+                 })
+               )
+
+      # Fill remaining 254 references (2..255); ref 1 must stay locked while segment 2 is uncertain
+      for expected <- 2..255 do
+        assert {:ok, %{reference: ^expected}} =
+                 ConcatReference.allocate(allocator, "21200000", ttl_ms: 60_000, clock: clock)
+      end
+
+      assert {:error, :exhausted} =
+               ConcatReference.allocate(allocator, "21200000", ttl_ms: 60_000, clock: clock)
+
+      # After TTL expires, ref 1 becomes eligible again
+      Agent.update(clock_agent, &(&1 + 60_000))
+
+      assert {:ok, %{reference: 1}} =
+               ConcatReference.allocate(allocator, "21200000", ttl_ms: 60_000, clock: clock)
+    end
+
+    test "pre-publish admission snapshot failure releases the durable lease immediately", %{
+      tmp_dir: tmp_dir
+    } do
+      {router, queue} =
+        start_pipeline(tmp_dir,
+          file: "routing-durable-snapshot-failure.json",
+          file_ops: SnapshotFailingOps
+        )
+
+      {:ok, allocator_pid} = ConcatReferenceMemory.start_link(name: nil)
+      allocator = ConcatReferenceMemory.store(allocator_pid)
+      clock = fn -> 1_000_000 end
+
+      SnapshotFailingOps.fail_dir!(tmp_dir)
+      on_exit(fn -> SnapshotFailingOps.clear_dir!(tmp_dir) end)
+
+      input = Map.put(valid_input(), :content, String.duplicate("a", 255))
+
+      assert {:error, {:dispatch, :snapshot_failed}} =
+               MtSubmitPipeline.submit(
+                 input,
+                 opts(router, queue, "mid-prepub-fail")
+                 |> Map.merge(%{
+                   concat_reference: allocator,
+                   concat_reference_ttl_ms: 60_000,
+                   concat_reference_clock: clock
+                 })
+               )
+
+      # Ref 1 was released while cursor stays at 1, so we can allocate 2..255 AND ref 1 (all 255 available)
+      refs =
+        for _ <- 1..255 do
+          {:ok, %{reference: ref}} =
+            ConcatReference.allocate(allocator, "21200000", ttl_ms: 60_000, clock: clock)
+
+          ref
+        end
+
+      assert Enum.sort(refs) == Enum.to_list(1..255)
+      assert hd(refs) == 2
+      assert List.last(refs) == 1
     end
 
     test "multipart pipeline dispatch stops on a definitive rejection and refunds its suffix", %{

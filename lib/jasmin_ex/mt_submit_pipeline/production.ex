@@ -12,6 +12,7 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   alias JasminEx.Messaging.RabbitMQ.Publisher
   alias JasminEx.Messaging.WorkQueue
   alias JasminEx.MtSubmitPipeline.ConcatReference
+  alias JasminEx.MtSubmitPipeline.ConcatReference.Lease
   alias JasminEx.MtSubmitPipeline.Segmentation
   alias JasminEx.MtSubmitPipeline.SegmentDispatch
   alias JasminEx.Routing
@@ -90,8 +91,13 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     route = message.route
     bill_id = message_id(opts)
 
-    with {:ok, message} <- prepare_multipart(message, opts),
-         {:ok, bill} <-
+    with {:ok, message} <- prepare_multipart(message, bill_id, opts) do
+      admit_prepared(message, router, route, bill_id, opts)
+    end
+  end
+
+  defp admit_prepared(message, router, route, bill_id, opts) do
+    with {:ok, bill} <-
            Bill.new(
              bill_id: bill_id,
              uid: message.uid,
@@ -103,6 +109,10 @@ defmodule JasminEx.MtSubmitPipeline.Production do
          {:ok, admission} <-
            Admission.new(bill: bill, ttl_ms: Map.get(opts, :ttl_ms, @default_ttl_ms)) do
       admit_message(message, router, bill_id, admission)
+    else
+      error ->
+        _ = release_reference(message, opts)
+        error
     end
   end
 
@@ -154,20 +164,34 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     with {:ok, envelopes} <- child_envelopes(message, opts, multipart),
          :ok <- register_dlr(message, opts) do
       router
-      |> SegmentDispatch.run(queue, message.admission, envelopes)
+      |> SegmentDispatch.run_detailed(queue, message.admission, envelopes)
       |> after_multipart_dispatch(message, opts)
     else
-      {:ambiguous, reason} -> {:error, {:ambiguous, reason}}
-      error -> error
+      {:ambiguous, reason} ->
+        _ = release_reference(message, opts)
+        {:error, {:ambiguous, reason}}
+
+      error ->
+        _ = release_reference(message, opts)
+        error
     end
+  end
+
+  defp after_multipart_dispatch({:ok, :duplicate} = duplicate, message, opts) do
+    _ = release_reference(message, opts)
+    duplicate
   end
 
   defp after_multipart_dispatch({:ok, _result} = ok, _message, _opts), do: ok
 
-  defp after_multipart_dispatch({:error, reason} = error, message, opts) do
-    if reason not in [:non_ok, :uncertain], do: _ = delete_dlr(message, opts)
-    error
+  defp after_multipart_dispatch({:error, :pre_publish, reason}, message, opts) do
+    _ = release_reference(message, opts)
+    _ = delete_dlr(message, opts)
+    {:error, reason}
   end
+
+  defp after_multipart_dispatch({:error, :post_publish, reason}, _message, _opts),
+    do: {:error, reason}
 
   defp dispatch_registered(message, router, queue, opts, envelope) do
     case register_dlr(message, opts) do
@@ -213,20 +237,26 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     if request_receipt?(opts), do: Map.put(submit, :registered_delivery, 1), else: submit
   end
 
-  defp prepare_multipart(%{encoded_short_message: encoded} = message, _opts)
+  defp prepare_multipart(%{encoded_short_message: encoded} = message, _bill_id, _opts)
        when byte_size(encoded) <= @max_encoded_octets,
        do: {:ok, message}
 
-  defp prepare_multipart(message, opts) do
+  defp prepare_multipart(message, bill_id, opts) do
     options = [
       concat: Map.get(opts, :concat, :udh),
       max_segments: Map.get(opts, :max_segments, 5)
     ]
 
     with {:ok, _template} <- plan(message, options ++ [reference: 1]),
-         {:ok, reference} <- allocate_reference(opts),
-         {:ok, plan} <- plan(message, options ++ [reference: reference]) do
-      {:ok, Map.put(message, :multipart, %{plan: plan, reference: reference})}
+         {:ok, reference, lease} <- allocate_reference(message, bill_id, opts) do
+      case plan(message, options ++ [reference: reference]) do
+        {:ok, plan} ->
+          {:ok, Map.put(message, :multipart, %{plan: plan, reference: reference, lease: lease})}
+
+        error ->
+          _ = release_lease(lease, opts)
+          error
+      end
     end
   end
 
@@ -237,9 +267,11 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
-  defp allocate_reference(%{reference_allocator: allocator}) when is_function(allocator, 0) do
+  defp allocate_reference(_message, _bill_id, %{reference_allocator: allocator})
+       when is_function(allocator, 0) do
     case allocator.() do
-      {:ok, reference} when reference in 1..255 -> {:ok, reference}
+      {:ok, reference} when reference in 1..255 -> {:ok, reference, nil}
+      {:error, :exhausted} -> {:error, :concat_reference_exhausted}
       _other -> {:error, :concat_reference_unavailable}
     end
   rescue
@@ -249,15 +281,40 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     :throw, _value -> {:error, :concat_reference_unavailable}
   end
 
-  defp allocate_reference(opts) do
-    opts
-    |> Map.get(:concat_reference, ConcatReference)
-    |> ConcatReference.next()
-    |> case do
-      {:ok, reference} when reference in 1..255 -> {:ok, reference}
+  defp allocate_reference(message, bill_id, opts) do
+    store = Map.get(opts, :concat_reference)
+
+    allocate_opts =
+      [
+        owner_id: lease_owner_id(bill_id),
+        ttl_ms: Map.get(opts, :concat_reference_ttl_ms, ConcatReference.default_ttl_ms())
+      ]
+      |> maybe_put_kw(:clock, Map.get(opts, :concat_reference_clock))
+
+    case ConcatReference.allocate(store, message.to, allocate_opts) do
+      {:ok, %Lease{reference: reference} = lease} -> {:ok, reference, lease}
+      {:error, :exhausted} -> {:error, :concat_reference_exhausted}
       _other -> {:error, :concat_reference_unavailable}
     end
   end
+
+  defp release_reference(%{multipart: %{lease: %Lease{} = lease}}, opts),
+    do: release_lease(lease, opts)
+
+  defp release_reference(_message, _opts), do: :ok
+
+  defp release_lease(%Lease{} = lease, opts) do
+    ConcatReference.release(Map.get(opts, :concat_reference), lease)
+  end
+
+  defp release_lease(_lease, _opts), do: :ok
+
+  defp lease_owner_id(bill_id) do
+    "#{bill_id}:#{Base.url_encode64(:crypto.strong_rand_bytes(8), padding: false)}"
+  end
+
+  defp maybe_put_kw(keyword, _key, nil), do: keyword
+  defp maybe_put_kw(keyword, key, value), do: Keyword.put(keyword, key, value)
 
   defp admit_message(%{multipart: %{}} = message, _router, bill_id, admission),
     do: {:ok, Map.merge(message, %{bill_id: bill_id, admission: admission})}
