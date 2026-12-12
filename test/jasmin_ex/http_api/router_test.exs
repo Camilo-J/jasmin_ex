@@ -917,17 +917,7 @@ defmodule JasminEx.HttpApi.RouterTest do
       end
 
     {:ok, metrics} = Metrics.start_link()
-
-    concat_reference =
-      case Keyword.fetch(opts, :concat_reference) do
-        {:ok, store} ->
-          store
-
-        :error ->
-          {:ok, pid} = ConcatReferenceMemory.start_link(name: nil)
-          ConcatReferenceMemory.store(pid)
-      end
-
+    concat_reference = resolve_concat_reference(opts)
     id = Keyword.get(opts, :id, "mid-http")
 
     router_opts = %{
@@ -964,6 +954,17 @@ defmodule JasminEx.HttpApi.RouterTest do
       end
 
     %{router: router, queue: queue, metrics: metrics, opts: router_opts}
+  end
+
+  defp resolve_concat_reference(opts) do
+    case Keyword.fetch(opts, :concat_reference) do
+      {:ok, store} ->
+        store
+
+      :error ->
+        {:ok, pid} = ConcatReferenceMemory.start_link(name: nil)
+        ConcatReferenceMemory.store(pid)
+    end
   end
 
   defp request(env, :get, path) do

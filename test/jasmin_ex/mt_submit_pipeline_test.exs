@@ -621,7 +621,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
                  })
                )
 
-      # Fill remaining 254 references (2..255); ref 1 must stay locked because segment 1 was queued & segment 2 uncertain
+      # Fill remaining 254 references (2..255); ref 1 must stay locked while segment 2 is uncertain
       for expected <- 2..255 do
         assert {:ok, %{reference: ^expected}} =
                  ConcatReference.allocate(allocator, "21200000", ttl_ms: 60_000, clock: clock)

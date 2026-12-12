@@ -81,7 +81,7 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReference.Redix do
   return 1
   """
 
-  @spec context(Config.t()) :: map()
+  @spec context(struct()) :: map()
   def context(%Config{} = config) do
     %{
       connection: JasminEx.StateStore.Connection,
@@ -90,43 +90,19 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReference.Redix do
     }
   end
 
-  @spec store(Config.t()) :: {__MODULE__, map()}
+  @spec store(struct()) :: {__MODULE__, map()}
   def store(%Config{} = config), do: {__MODULE__, context(config)}
 
   @impl true
   def allocate(context, domain, owner_id, ttl_ms, now_ms) do
     expires_at_ms = now_ms + ttl_ms
 
-    with physical_key when is_binary(physical_key) <- physical_key(context, domain) do
-      cmd = [
-        "EVAL",
-        @allocate_lua,
-        "1",
-        physical_key,
-        Integer.to_string(now_ms),
-        Integer.to_string(ttl_ms),
-        Integer.to_string(expires_at_ms),
-        owner_id
-      ]
+    case physical_key(context, domain) do
+      physical_key when is_binary(physical_key) ->
+        eval_allocate(context, physical_key, domain, owner_id, ttl_ms, now_ms, expires_at_ms)
 
-      case command(context, cmd) do
-        {:ok, ref} when is_integer(ref) and ref in 1..255 ->
-          {:ok,
-           %Lease{
-             domain: domain,
-             reference: ref,
-             owner_id: owner_id,
-             expires_at_ms: expires_at_ms
-           }}
-
-        {:ok, 0} ->
-          {:error, :exhausted}
-
-        _other ->
-          {:error, :unavailable}
-      end
-    else
-      _other -> {:error, :unavailable}
+      _other ->
+        {:error, :unavailable}
     end
   catch
     :exit, _reason -> {:error, :unavailable}
@@ -134,19 +110,55 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReference.Redix do
 
   @impl true
   def release(context, %Lease{domain: domain, reference: ref, owner_id: owner_id}) do
-    with physical_key when is_binary(physical_key) <- physical_key(context, domain) do
-      cmd = ["EVAL", @release_lua, "1", physical_key, Integer.to_string(ref), owner_id]
+    case physical_key(context, domain) do
+      physical_key when is_binary(physical_key) ->
+        eval_release(context, physical_key, ref, owner_id)
 
-      case command(context, cmd) do
-        {:ok, 1} -> :released
-        {:ok, 0} -> :not_owned
-        _other -> {:error, :unavailable}
-      end
-    else
-      _other -> {:error, :unavailable}
+      _other ->
+        {:error, :unavailable}
     end
   catch
     :exit, _reason -> {:error, :unavailable}
+  end
+
+  defp eval_allocate(context, physical_key, domain, owner_id, ttl_ms, now_ms, expires_at_ms) do
+    cmd = [
+      "EVAL",
+      @allocate_lua,
+      "1",
+      physical_key,
+      Integer.to_string(now_ms),
+      Integer.to_string(ttl_ms),
+      Integer.to_string(expires_at_ms),
+      owner_id
+    ]
+
+    case command(context, cmd) do
+      {:ok, ref} when is_integer(ref) and ref in 1..255 ->
+        {:ok,
+         %Lease{
+           domain: domain,
+           reference: ref,
+           owner_id: owner_id,
+           expires_at_ms: expires_at_ms
+         }}
+
+      {:ok, 0} ->
+        {:error, :exhausted}
+
+      _other ->
+        {:error, :unavailable}
+    end
+  end
+
+  defp eval_release(context, physical_key, ref, owner_id) do
+    cmd = ["EVAL", @release_lua, "1", physical_key, Integer.to_string(ref), owner_id]
+
+    case command(context, cmd) do
+      {:ok, 1} -> :released
+      {:ok, 0} -> :not_owned
+      _other -> {:error, :unavailable}
+    end
   end
 
   defp physical_key(%{key_namespace: namespace}, domain),

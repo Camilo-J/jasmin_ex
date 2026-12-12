@@ -49,12 +49,24 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReference do
   def allocate(_store, _domain, _opts), do: {:error, :unavailable}
 
   @spec release(store() | term(), Lease.t()) :: release_result()
-  def release(
-        {module, context},
-        %Lease{domain: domain, reference: ref, owner_id: owner_id} = lease
-      )
-      when is_atom(module) and not is_nil(module) and is_binary(domain) and byte_size(domain) > 0 and
-             ref in 1..255 and is_binary(owner_id) and byte_size(owner_id) > 0 do
+  def release({module, context}, lease) when is_atom(module) and not is_nil(module) do
+    if valid_lease?(lease) do
+      dispatch_release(module, context, lease)
+    else
+      {:error, {:invalid_argument, :lease}}
+    end
+  end
+
+  def release(_store, _lease), do: {:error, :unavailable}
+
+  defp valid_lease?(%Lease{domain: domain, reference: ref, owner_id: owner_id})
+       when is_binary(domain) and byte_size(domain) > 0 and ref in 1..255 and
+              is_binary(owner_id) and byte_size(owner_id) > 0,
+       do: true
+
+  defp valid_lease?(_lease), do: false
+
+  defp dispatch_release(module, context, lease) do
     case module.release(context, lease) do
       :released -> :released
       :not_owned -> :not_owned
@@ -66,11 +78,6 @@ defmodule JasminEx.MtSubmitPipeline.ConcatReference do
     :exit, _reason -> {:error, :unavailable}
     :throw, _value -> {:error, :unavailable}
   end
-
-  def release({module, _context}, _lease) when is_atom(module) and not is_nil(module),
-    do: {:error, {:invalid_argument, :lease}}
-
-  def release(_store, _lease), do: {:error, :unavailable}
 
   defp dispatch_allocate(module, context, domain, owner_id, ttl_ms, now_ms) do
     case module.allocate(context, domain, owner_id, ttl_ms, now_ms) do
