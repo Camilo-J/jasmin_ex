@@ -16,7 +16,7 @@ defmodule JasminEx.Routing.User do
 
   @type t :: %__MODULE__{
           uid: String.t(),
-          gid: String.t(),
+          gid: String.t() | nil,
           username: String.t(),
           credential: Credential.t(),
           enabled: boolean(),
@@ -34,7 +34,7 @@ defmodule JasminEx.Routing.User do
              | :invalid_enabled
              | :invalid_dlr_permission}
   def new(attrs) when is_list(attrs) do
-    with {:ok, group} <- require_group(Keyword.get(attrs, :group)),
+    with {:ok, gid} <- optional_gid(Keyword.fetch(attrs, :group)),
          {:ok, uid} <- validate_uid(Keyword.get(attrs, :uid)),
          {:ok, username} <- validate_username(Keyword.get(attrs, :username)),
          {:ok, enabled} <- validate_enabled(Keyword.get(attrs, :enabled, true)),
@@ -46,7 +46,7 @@ defmodule JasminEx.Routing.User do
       {:ok,
        %__MODULE__{
          uid: uid,
-         gid: group.gid,
+         gid: gid,
          username: username,
          credential: credential,
          enabled: enabled,
@@ -72,8 +72,10 @@ defmodule JasminEx.Routing.User do
 
   def set_http_set_dlr_method(%__MODULE__{}, _value), do: {:error, :invalid_dlr_permission}
 
-  defp require_group(%Group{} = group), do: {:ok, group}
-  defp require_group(_group), do: {:error, :unknown_group}
+  # Only an omitted group means "no group". An explicit nil is usually a failed lookup.
+  defp optional_gid(:error), do: {:ok, nil}
+  defp optional_gid({:ok, %Group{gid: gid}}), do: {:ok, gid}
+  defp optional_gid({:ok, _group}), do: {:error, :unknown_group}
 
   defp validate_uid(uid) when is_binary(uid) do
     if Regex.match?(@uid_pattern, uid), do: {:ok, uid}, else: {:error, :invalid_uid}

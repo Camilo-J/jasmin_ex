@@ -77,6 +77,7 @@ defmodule JasminEx.Routing do
   defp class({:ok, _value}), do: :ok
   defp class({:error, reason}), do: reason
 
+  defp group_enabled?(_state, nil), do: true
   defp group_enabled?(%{groups: groups}, gid), do: match?(%Group{enabled: true}, groups[gid])
 
   defp find_user(users, username) do

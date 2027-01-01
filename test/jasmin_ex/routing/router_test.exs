@@ -67,7 +67,7 @@ defmodule JasminEx.Routing.RouterTest do
     assert {:error, :invalid_gid} = Routing.put_group(router, gid: "bad!")
 
     assert {:error, :unknown_group} =
-             Routing.put_user(router, uid: "u1", username: "alice", secret: "s3cret")
+             Routing.put_user(router, uid: "u1", username: "alice", secret: "s3cret", group: nil)
 
     assert {:error, :invalid_order} =
              Routing.put_route(router,

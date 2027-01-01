@@ -449,6 +449,8 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
+  defp fetch_group(_snapshot, nil), do: {:ok, nil}
+
   defp fetch_group(%{groups: groups}, gid) do
     case Map.fetch(groups, gid) do
       {:ok, group} -> {:ok, group}

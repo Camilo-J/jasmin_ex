@@ -167,6 +167,22 @@ defmodule JasminEx.Routing.SnapshotTest do
     assert Snapshot.restore(config) == {:ok, state}
   end
 
+  test "users without a group round-trip and survive group deletion", %{tmp_dir: tmp_dir} do
+    config = tmp_config(tmp_dir, "ungrouped")
+    router = start_supervised!({Routing.Router, [config: config]}, id: :ungrouped)
+    {:ok, group} = Routing.put_group(router, gid: "ops")
+    {:ok, _} = Routing.put_user(router, uid: "u1", username: "alice", secret: "a", group: group)
+    {:ok, _} = Routing.put_user(router, uid: "u2", username: "bob", secret: "b")
+
+    assert {:ok, restored} = Snapshot.restore(config)
+    assert restored == Routing.snapshot(router)
+    assert restored.users["u2"].gid == nil
+
+    assert {:ok, "ops"} = Routing.delete_group(router, "ops")
+    assert Map.keys(Routing.snapshot(router).users) == ["u2"]
+    assert {:ok, %User{uid: "u2"}} = Routing.authenticate(router, "bob", "b")
+  end
+
   test "v4 writes DLR permission flags; v1-v3 default true; false round-trips", %{
     tmp_dir: tmp_dir
   } do

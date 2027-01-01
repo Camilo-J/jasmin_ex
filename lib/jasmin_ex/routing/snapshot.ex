@@ -69,7 +69,7 @@ defmodule JasminEx.Routing.Snapshot do
   defp encode_user(%{credential: cred} = user) do
     %{
       "uid" => user.uid,
-      "gid" => user.gid,
+      "gid" => user.gid || :null,
       "username" => user.username,
       "enabled" => user.enabled,
       "credential" => encode_credential(cred),
@@ -166,7 +166,7 @@ defmodule JasminEx.Routing.Snapshot do
          "credential" => cred
        })
        when is_binary(uid) and is_binary(username) and is_boolean(enabled) do
-    with {:ok, group} <- Map.fetch(state.groups, gid),
+    with {:ok, gid} <- load_gid(state, gid),
          {:ok, cred} <- decode_credential(cred),
          true <-
            Regex.match?(~r/^[A-Za-z0-9_-]{1,16}$/, uid) and
@@ -174,7 +174,7 @@ defmodule JasminEx.Routing.Snapshot do
          do:
            State.put_user(state, %User{
              uid: uid,
-             gid: group.gid,
+             gid: gid,
              username: username,
              credential: cred,
              enabled: enabled
@@ -183,6 +183,12 @@ defmodule JasminEx.Routing.Snapshot do
   end
 
   defp load_user(_state, _attrs), do: {:error, :invalid_state}
+
+  defp load_gid(_state, :null), do: {:ok, nil}
+
+  defp load_gid(state, gid) do
+    if Map.has_key?(state.groups, gid), do: {:ok, gid}, else: {:error, :invalid_state}
+  end
 
   defp decode_credential(%{
          "algorithm" => "pbkdf2-hmac-sha256-v1",

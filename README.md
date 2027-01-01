@@ -198,6 +198,14 @@ Typed HTTP 400 bodies keep the existing `error:<reason>\n` contract:
 | `invalid_content` | Text cannot be represented, or hex bytes fail the coding's structure |
 | `message_too_long` | Encoded wire octets exceed 254 |
 
+## Users and groups
+
+Groups are optional. Omit `group` when creating a user that stands on its own
+and route it with a user filter. Use a group to disable, delete, or route
+several users together: disabling a group blocks its users, and deleting it
+deletes them. Passing `group: nil` explicitly is rejected with
+`:unknown_group`, so a failed lookup never creates an ungrouped user.
+
 ## Billing
 
 The gateway does not charge for messages: there are no balances, rates, or

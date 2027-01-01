@@ -29,7 +29,7 @@ defmodule JasminEx.Routing.State do
   @spec put_user(t(), User.t()) :: {:ok, t()} | {:error, :unknown_group | :duplicate_username}
   def put_user(%__MODULE__{} = state, %User{uid: uid, gid: gid, username: username} = user) do
     cond do
-      not Map.has_key?(state.groups, gid) ->
+      not is_nil(gid) and not Map.has_key?(state.groups, gid) ->
         {:error, :unknown_group}
 
       username_taken?(state.users, uid, username) ->

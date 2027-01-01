@@ -325,6 +325,15 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert {Routing.snapshot(env.router), File.read!(path), File.stat!(path).inode} == before
     end
 
+    test "a user without a group can send", %{tmp_dir: tmp_dir} do
+      env = start_http(tmp_dir)
+      {:ok, _} = Routing.put_user(env.router, uid: "u2", username: "bob", secret: "b0b")
+      fields = Map.merge(send_fields(), %{"username" => "bob", "password" => "b0b"})
+
+      assert request(env, :post, "/send", fields).status == 200
+      assert [_envelope] = FakeQueue.envelopes(env.queue)
+    end
+
     test "POST /rate and POST /balance no longer exist", %{tmp_dir: tmp_dir} do
       env = start_http(tmp_dir)
       credentials = Map.take(send_fields(), ["username", "password"])

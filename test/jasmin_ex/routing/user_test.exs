@@ -1,8 +1,11 @@
 defmodule JasminEx.Routing.UserTest do
   use ExUnit.Case, async: true
 
+  alias JasminEx.Routing
   alias JasminEx.Routing.Credential
+  alias JasminEx.Routing.Filter
   alias JasminEx.Routing.Group
+  alias JasminEx.Routing.Routable
   alias JasminEx.Routing.State
   alias JasminEx.Routing.User
 
@@ -22,14 +25,11 @@ defmodule JasminEx.Routing.UserTest do
     refute inspect(user) =~ inspect(user.credential.digest)
   end
 
-  test "rejects users without an existing group or with invalid identity fields" do
+  test "rejects users with an invalid group or invalid identity fields" do
     assert {:ok, group} = Group.new(gid: "ops")
 
     assert {:error, :unknown_group} =
              User.new(uid: "u1", username: "alice", secret: "s3cret", group: nil)
-
-    assert {:error, :unknown_group} =
-             User.new(uid: "u1", username: "alice", secret: "s3cret")
 
     assert {:error, :invalid_uid} =
              User.new(
@@ -70,6 +70,46 @@ defmodule JasminEx.Routing.UserTest do
 
     assert {:error, :duplicate_username} = State.put_user(state, duplicate)
     assert {:error, :unknown_group} = State.put_user(State.new(), alice)
+  end
+
+  test "a user without a group authenticates, routes by user, and never matches a group filter" do
+    assert {:ok, %User{gid: nil} = user} =
+             User.new(uid: "u1", username: "alice", secret: "s3cret")
+
+    assert {:ok, state} = State.put_user(State.new(), user)
+    assert {:ok, %User{uid: "u1"}} = Routing.authenticate_snapshot(state, "alice", "s3cret")
+
+    assert {:error, :invalid_credentials} =
+             Routing.authenticate_snapshot(state, "alice", "wrong")
+
+    attrs = [user: user, source: "1616", destination: "21200000", content: "hi"]
+    assert {:ok, routable} = Routable.new([group: nil] ++ attrs)
+    {:ok, by_user} = Filter.User.new(uid: "u1")
+    {:ok, by_group} = Filter.Group.new(gid: "ops")
+    assert Filter.match?([by_user], routable)
+    refute Filter.match?([by_group], routable)
+
+    {:ok, group} = Group.new(gid: "ops")
+    assert {:error, :invalid_group} = Routable.new([group: group] ++ attrs)
+  end
+
+  test "a grouped user still fails closed without its group" do
+    assert {:ok, group} = Group.new(gid: "ops")
+    assert {:ok, user} = User.new(uid: "u1", username: "alice", secret: "s3cret", group: group)
+
+    assert {:error, :invalid_group} =
+             Routable.new(
+               user: user,
+               group: nil,
+               source: "1616",
+               destination: "21200000",
+               content: "hi"
+             )
+
+    orphaned = %State{users: %{"u1" => user}}
+
+    assert {:error, :group_disabled} =
+             Routing.authenticate_snapshot(orphaned, "alice", "s3cret")
   end
 
   test "new and existing users default DLR permissions to true" do
