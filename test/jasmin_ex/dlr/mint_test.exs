@@ -348,17 +348,15 @@ defmodule JasminEx.Dlr.MintBrokerIntegrationTest do
       outcome
     end
 
-    {:ok, worker} =
-      Worker.start_link(
-        queue_kind: :http,
-        queue: names.http,
-        processor: processor,
-        client: Client,
-        connection: conn,
-        name: nil
-      )
-
-    on_exit(fn -> if Process.alive?(worker), do: GenServer.stop(worker) end)
+    start_supervised!(
+      {Worker,
+       queue_kind: :http,
+       queue: names.http,
+       processor: processor,
+       client: Client,
+       connection: conn,
+       name: nil}
+    )
 
     now = System.system_time(:millisecond)
 
