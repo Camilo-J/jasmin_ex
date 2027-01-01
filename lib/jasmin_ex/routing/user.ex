@@ -12,8 +12,6 @@ defmodule JasminEx.Routing.User do
               [
                 balance_minor: nil,
                 submit_quota: nil,
-                smpp_credential: nil,
-                max_bindings: 0,
                 set_dlr_level: true,
                 http_set_dlr_method: true
               ]
@@ -26,8 +24,6 @@ defmodule JasminEx.Routing.User do
           enabled: boolean(),
           balance_minor: non_neg_integer() | nil,
           submit_quota: non_neg_integer() | nil,
-          smpp_credential: Credential.t() | nil,
-          max_bindings: non_neg_integer(),
           set_dlr_level: boolean(),
           http_set_dlr_method: boolean()
         }
@@ -73,21 +69,6 @@ defmodule JasminEx.Routing.User do
   end
 
   def new(_attrs), do: {:error, :unknown_group}
-
-  @spec set_smpp_secret(t(), term()) :: {:ok, t()} | {:error, :invalid_secret}
-  def set_smpp_secret(%__MODULE__{} = user, secret) do
-    with {:ok, credential} <- Credential.hash(secret) do
-      {:ok, %{user | smpp_credential: credential}}
-    end
-  end
-
-  @spec set_max_bindings(t(), term()) :: {:ok, t()} | {:error, :invalid_max_bindings}
-  def set_max_bindings(%__MODULE__{} = user, limit)
-      when is_integer(limit) and limit >= 0 and limit <= @max_int64 do
-    {:ok, %{user | max_bindings: limit}}
-  end
-
-  def set_max_bindings(%__MODULE__{}, _limit), do: {:error, :invalid_max_bindings}
 
   @spec set_dlr_level(t(), term()) :: {:ok, t()} | {:error, :invalid_dlr_permission}
   def set_dlr_level(%__MODULE__{} = user, value) when is_boolean(value) do

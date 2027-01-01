@@ -6,7 +6,6 @@ defmodule JasminEx.HttpApi.ApplicationTest do
   alias JasminEx.HttpApi.Supervisor, as: HttpSupervisor
   alias JasminEx.MtSubmitPipeline.ConcatReference.Redix, as: ConcatReferenceRedix
   alias JasminEx.Smpp.ConnectorSupervisor
-  alias JasminEx.Smpp.Server.Supervisor, as: ServerSupervisor
   alias JasminEx.StateStore.Connection
 
   test "omits HTTP API when config is absent or disabled" do
@@ -20,7 +19,6 @@ defmodule JasminEx.HttpApi.ApplicationTest do
     children =
       Application.children(
         smpp_connectors: [%{name: :connector}],
-        smpp_server: [enabled: true, port: 2775],
         http_api: [
           enabled: true,
           port: 0,
@@ -34,7 +32,6 @@ defmodule JasminEx.HttpApi.ApplicationTest do
              %{id: Connection},
              {JasminEx.Routing.Router, _},
              {ConnectorSupervisor, [%{name: :connector}]},
-             {ServerSupervisor, _server_opts},
              {HttpSupervisor, opts}
            ] = children
 

@@ -101,32 +101,24 @@ defmodule JasminEx.Routing.SnapshotTest do
              start_supervised({Routing.Router, [config: corrupt]}, id: :corrupt)
   end
 
-  test "v1/v2 invent no SMPP secret; v3 round-trips hashed secret; bad v3 fails closed", %{
+  test "v7 drops northbound SMPP fields; older snapshots that carry them still restore", %{
     tmp_dir: tmp_dir
   } do
-    assert {:ok, v1} = Snapshot.restore(write_json(tmp_dir, "v1", legacy(1)))
-    assert {v1.users["u1"].smpp_credential, v1.users["u1"].max_bindings} == {nil, 0}
-    assert {:ok, v2} = Snapshot.restore(write_json(tmp_dir, "v2", legacy(2)))
-    assert {v2.users["u1"].smpp_credential, v2.users["u1"].max_bindings} == {nil, 0}
+    config = tmp_config(tmp_dir, "v7")
+    assert :ok = Snapshot.write(persisted_state(), config)
 
-    {:ok, user} = User.set_smpp_secret(persisted_state().users["u1"], "smpp-secret")
-    {:ok, user} = User.set_max_bindings(user, 2)
-    {:ok, state} = State.put_user(%{persisted_state() | users: %{}}, user)
-    config = tmp_config(tmp_dir, "v3")
-    assert :ok = Snapshot.write(state, config)
-    assert %{"version" => 6} = config.snapshot_path |> File.read!() |> :json.decode()
-    refute File.read!(config.snapshot_path) =~ "smpp-secret"
+    assert %{"version" => 7, "users" => [encoded]} =
+             config.snapshot_path |> File.read!() |> :json.decode()
+
+    refute Map.has_key?(encoded, "smpp_credential")
+    refute Map.has_key?(encoded, "max_bindings")
     assert {:ok, restored} = Snapshot.restore(config)
-    assert restored.users["u1"].max_bindings == 2
-    assert Credential.verify(restored.users["u1"].smpp_credential, "smpp-secret")
+    assert Credential.verify(restored.users["u1"].credential, "s3cret")
 
-    bad_user =
-      Map.merge(hd(legacy(2)["users"]), %{"smpp_credential" => "plaintext", "max_bindings" => 2})
-
-    bad = %{legacy(2) | "version" => 3, "users" => [bad_user]}
-
-    assert {:error, {:restore_failed, :invalid_state}} =
-             Snapshot.restore(write_json(tmp_dir, "bad", bad))
+    assert {:ok, v3} = Snapshot.restore(write_json(tmp_dir, "v3", legacy(3)))
+    assert %User{uid: "u1", username: "alice"} = user = v3.users["u1"]
+    refute Map.has_key?(user, :smpp_credential)
+    refute Map.has_key?(user, :max_bindings)
 
     assert {:error, {:restore_failed, :invalid_state}} =
              Snapshot.restore(write_json(tmp_dir, "v6-legacy", Map.put(legacy(2), "version", 6)))
@@ -151,7 +143,7 @@ defmodule JasminEx.Routing.SnapshotTest do
     config = tmp_config(tmp_dir, "v4-dlr")
     assert :ok = Snapshot.write(state, config)
 
-    assert %{"version" => 6, "users" => [encoded]} =
+    assert %{"version" => 7, "users" => [encoded]} =
              config.snapshot_path |> File.read!() |> :json.decode()
 
     assert encoded["set_dlr_level"] == false
@@ -164,7 +156,7 @@ defmodule JasminEx.Routing.SnapshotTest do
              Snapshot.restore(write_json(tmp_dir, "v6", Map.put(legacy(2), "version", 6)))
 
     assert {:error, {:restore_failed, :unsupported_version}} =
-             Snapshot.restore(write_json(tmp_dir, "v7", Map.put(legacy(2), "version", 7)))
+             Snapshot.restore(write_json(tmp_dir, "v8", Map.put(legacy(2), "version", 8)))
   end
 
   test "missing restore stays empty when leftover /tmp/jr-missing snapshot exists", %{

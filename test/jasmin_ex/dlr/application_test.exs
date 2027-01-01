@@ -10,7 +10,6 @@ defmodule JasminEx.Dlr.ApplicationTest do
   alias JasminEx.Messaging.RabbitMQ.Supervisor, as: MessagingSupervisor
   alias JasminEx.Messaging.RabbitMQ.TopicPublisher
   alias JasminEx.Smpp.ConnectorSupervisor
-  alias JasminEx.Smpp.Server.Supervisor, as: ServerSupervisor
   alias JasminEx.StateStore.Redix, as: StateStore
 
   @messaging [
@@ -114,7 +113,6 @@ defmodule JasminEx.Dlr.ApplicationTest do
         messaging: @messaging,
         dlr: [enabled: true],
         smpp_connectors: [%{name: :connector}],
-        smpp_server: [enabled: true, port: 2775],
         http_api: [enabled: true, port: 0]
       )
 
@@ -124,7 +122,6 @@ defmodule JasminEx.Dlr.ApplicationTest do
              {MessagingSupervisor, _messaging_opts},
              {DlrSupervisor, dlr_opts},
              {ConnectorSupervisor, _connector_opts},
-             {ServerSupervisor, _server_opts},
              {JasminEx.HttpApi.Supervisor, _http_opts}
            ] = children
 

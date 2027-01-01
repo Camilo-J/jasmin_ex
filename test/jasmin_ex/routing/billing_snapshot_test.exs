@@ -130,7 +130,7 @@ defmodule JasminEx.Routing.BillingSnapshotTest do
     assert hd(dispatch.children).status == :unattempted
     assert :ok = Snapshot.write(state, config)
 
-    assert %{"version" => 6, "segment_dispatches" => [_encoded]} =
+    assert %{"version" => 7, "segment_dispatches" => [_encoded]} =
              config.snapshot_path |> File.read!() |> :json.decode()
 
     refute File.read!(config.snapshot_path) =~ "short_message"
