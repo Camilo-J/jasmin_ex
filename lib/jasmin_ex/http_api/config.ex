@@ -6,7 +6,8 @@ defmodule JasminEx.HttpApi.Config do
             port: 1401,
             concat: :udh,
             max_segments: 5,
-            concat_reference_ttl_s: 3_600
+            concat_reference_ttl_s: 3_600,
+            idempotency_ttl_s: 86_400
 
   def new(opts \\ [])
 
@@ -22,7 +23,8 @@ defmodule JasminEx.HttpApi.Config do
       concat: concat!(Keyword.get(opts, :concat, :udh)),
       max_segments: max_segments!(Keyword.get(opts, :max_segments, 5)),
       concat_reference_ttl_s:
-        concat_reference_ttl_s!(Keyword.get(opts, :concat_reference_ttl_s, 3_600))
+        concat_reference_ttl_s!(Keyword.get(opts, :concat_reference_ttl_s, 3_600)),
+      idempotency_ttl_s: idempotency_ttl_s!(Keyword.get(opts, :idempotency_ttl_s, 86_400))
     }
   end
 
@@ -41,4 +43,11 @@ defmodule JasminEx.HttpApi.Config do
 
   defp concat_reference_ttl_s!(_ttl_s),
     do: raise(ArgumentError, "HTTP API concat_reference_ttl_s must be a positive integer")
+
+  # Must outlive the one-hour resume window, or an interrupted message would be
+  # forgotten and sent again instead of being reported as unresolved.
+  defp idempotency_ttl_s!(ttl_s) when is_integer(ttl_s) and ttl_s >= 7_200, do: ttl_s
+
+  defp idempotency_ttl_s!(_ttl_s),
+    do: raise(ArgumentError, "HTTP API idempotency_ttl_s must be an integer of at least 7200")
 end

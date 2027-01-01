@@ -11,24 +11,35 @@ defmodule JasminEx.Messaging.SettlementJournal do
       :state,
       evidence: %{},
       known_response: nil,
-      dispatched_at_ms: nil
+      dispatched_at_ms: nil,
+      copy: nil
     ]
   end
 
   @doc """
   Builds the pre-send record. `dispatched_at_ms` is the wall-clock time taken
-  just before the record is written, so it never lags the actual submit.
+  just before the record is written, so it never lags the actual submit. `copy`
+  is the `enqueued_at` of the envelope, which tells apart two publishes of the
+  same message.
   """
-  def dispatching(gateway_id, attempt, dispatched_at_ms \\ nil)
+  def dispatching(gateway_id, attempt, dispatched_at_ms \\ nil, copy \\ nil)
       when is_binary(gateway_id) and is_integer(attempt) and attempt > 0 and
              (is_nil(dispatched_at_ms) or (is_integer(dispatched_at_ms) and dispatched_at_ms >= 0)) do
     %Record{
       gateway_id: gateway_id,
       attempt: attempt,
       state: :dispatching,
-      dispatched_at_ms: dispatched_at_ms
+      dispatched_at_ms: dispatched_at_ms,
+      copy: copy
     }
   end
+
+  @doc """
+  Whether the record was written for another publish of the same message. Records
+  without a copy predate this field and are treated as the same one.
+  """
+  def other_copy?(%Record{copy: nil}, _copy), do: false
+  def other_copy?(%Record{copy: recorded}, copy), do: recorded != copy
 
   def record_outcome(%Record{state: :dispatching} = record, {state, evidence})
       when state in [:not_sent, :sent] and is_map(evidence) do
@@ -71,6 +82,14 @@ defmodule JasminEx.Messaging.SettlementJournal do
 
   def known_response(%Record{known_response: known}) when is_map(known), do: {:ok, known}
   def known_response(%Record{}), do: :none
+
+  @min_retention_ms 7_200_000
+
+  @doc """
+  Shortest time a journal record may be kept. An idempotent HTTP retry can
+  publish a second copy for up to one hour, and that copy must still find it.
+  """
+  def min_retention_ms, do: @min_retention_ms
 
   def event_id(connector_id, gateway_id, attempt)
       when is_binary(connector_id) and is_binary(gateway_id) and is_integer(attempt) do

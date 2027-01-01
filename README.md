@@ -198,6 +198,29 @@ Typed HTTP 400 bodies keep the existing `error:<reason>\n` contract:
 | `invalid_content` | Text cannot be represented, or hex bytes fail the coding's structure |
 | `message_too_long` | Encoded wire octets exceed 254 |
 
+### Idempotent submission
+
+`POST /send` accepts an optional `Idempotency-Key` request header, so a client can retry without sending the same SMS twice. Without the header nothing changes.
+
+A key is one header of 1 to 255 visible ASCII bytes (`0x21` to `0x7E`). Keys are scoped per user, and only a SHA-256 digest is stored. The body that must match is `to`, `from`, the encoded message bytes, the coding and the DLR options; only a fingerprint of it is stored.
+
+| Situation | Response |
+| --- | --- |
+| New key | `200` with the message id |
+| Same key, message already queued | `200` with the same id; nothing is published again |
+| Same key, different body | `422 error:idempotency_key_reused` |
+| Same key, first request still running | `409 error:idempotency_in_progress`; retry later |
+| Interrupted submission older than one hour | `409 error:idempotency_unresolved`; nothing is published |
+| Invalid header | `400 error:invalid_idempotency_key` |
+| The idempotency store or settlement journal cannot answer before publishing | `503 error:idempotency_unavailable`; nothing is published |
+
+Retry guidance:
+
+- After a `503`, a lost response or a timeout, retry with the same key and body. Validation, routing and single-message broker rejections release the key, so the retry starts fresh. An interrupted submission (gateway stop, unconfirmed publish, partially published multipart) is resumed within one hour with the same message id.
+- Do not retry a `409 error:idempotency_unresolved` automatically: check what was delivered, then decide whether to send again with a new key.
+
+Records are kept for `idempotency_ttl_s` seconds from the first request (HTTP API configuration, integer of at least `7200`, default `86400`). This is not exactly-once handset delivery; the limits are listed under [Partial publication](docs/http-long-messages.md#partial-publication).
+
 ## Users and groups
 
 Groups are optional. Omit `group` when creating a user that stands on its own

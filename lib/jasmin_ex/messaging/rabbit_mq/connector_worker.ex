@@ -175,7 +175,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
     if dispatchable?(state) do
       case StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt) do
         :missing -> submit_fresh(state, envelope, meta)
-        {:ok, record} -> settle_or_replay(state, envelope, meta, record)
+        {:ok, record} -> settle_known(state, envelope, meta, record)
         _ -> state
       end
     else
@@ -190,6 +190,20 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
       _ ->
         state
+    end
+  end
+
+  defp settle_known(state, envelope, meta, record) do
+    if SettlementJournal.other_copy?(record, envelope.enqueued_at) do
+      Telemetry.emit([:duplicate], %{}, %{
+        connector_id: state.connector_id,
+        gateway_id: envelope.gateway_id,
+        attempt: envelope.attempt
+      })
+
+      finish(state, :ack, meta, envelope)
+    else
+      settle_or_replay(state, envelope, meta, record)
     end
   end
 
@@ -223,12 +237,19 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp persist_dispatching(%{store: {module, _} = store, config: config} = state, envelope)
        when is_atom(module) do
     record =
-      SettlementJournal.dispatching(envelope.gateway_id, envelope.attempt, observed_at_ms(state))
+      SettlementJournal.dispatching(
+        envelope.gateway_id,
+        envelope.attempt,
+        observed_at_ms(state),
+        envelope.enqueued_at
+      )
 
-    StateStoreJournal.write(store, record, config.default_expiry_ms)
+    StateStoreJournal.write(store, record, retention_ms(config.default_expiry_ms))
   end
 
   defp persist_dispatching(_state, _envelope), do: {:error, :unavailable}
+
+  defp retention_ms(ttl_ms), do: max(ttl_ms, SettlementJournal.min_retention_ms())
 
   defp persist_known_response(state, envelope, attrs) do
     ttl = state.dlr_outcome_ttl_ms || SettlementJournal.outcome_retention_ms(7_200)
@@ -240,7 +261,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
              record,
              known_attrs(state, envelope, attrs, record.dispatched_at_ms)
            ),
-         :ok <- StateStoreJournal.write(state.store, recorded, ttl) do
+         :ok <- StateStoreJournal.write(state.store, recorded, retention_ms(ttl)) do
       {:ok, recorded.known_response}
     end
   end
@@ -475,7 +496,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp persist_outcome(%{store: store, config: config}, envelope, journal_state, evidence) do
     with {:ok, record} <- StateStoreJournal.read(store, envelope.gateway_id, envelope.attempt),
          {:ok, recorded} <- keep_or_record(record, {journal_state, evidence}),
-         :ok <- StateStoreJournal.write(store, recorded, config.default_expiry_ms) do
+         :ok <-
+           StateStoreJournal.write(store, recorded, retention_ms(config.default_expiry_ms)) do
       {:ok, record.dispatched_at_ms}
     end
   end
@@ -565,7 +587,12 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
     extras = %{decision: decision, connector_id: state.connector_id}
     extras = if envelope, do: Map.put(extras, :gateway_id, envelope.gateway_id), else: extras
     Telemetry.emit([:settlement], %{}, extras)
-    settle_classified(%{state | inflight: {:classified, decision, meta}})
+
+    settle_classified(%{
+      state
+      | inflight: {:classified, decision, meta},
+        phase: :submit_attempted
+    })
   end
 
   defp settle_classified(%{inflight: {:classified, decision, meta}} = state) do

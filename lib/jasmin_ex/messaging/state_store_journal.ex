@@ -34,6 +34,7 @@ defmodule JasminEx.Messaging.StateStoreJournal do
           }
           |> maybe_put_known_response(record.known_response)
           |> maybe_put_dispatched_at(record.dispatched_at_ms)
+          |> maybe_put_copy(record.copy)
 
         {:ok, payload |> :json.encode() |> IO.iodata_to_binary()}
 
@@ -58,7 +59,8 @@ defmodule JasminEx.Messaging.StateStoreJournal do
          {:ok, state} <- known_state(state),
          {:ok, evidence} <- SettlementJournal.canonicalize_evidence(evidence),
          {:ok, known_response} <- decode_known_response(map),
-         {:ok, dispatched_at_ms} <- decode_dispatched_at(map) do
+         {:ok, dispatched_at_ms} <- decode_dispatched_at(map),
+         {:ok, copy} <- decode_copy(map) do
       {:ok,
        %Record{
          gateway_id: gateway_id,
@@ -66,7 +68,8 @@ defmodule JasminEx.Messaging.StateStoreJournal do
          state: state,
          evidence: evidence,
          known_response: known_response,
-         dispatched_at_ms: dispatched_at_ms
+         dispatched_at_ms: dispatched_at_ms,
+         copy: copy
        }}
     else
       _ -> {:error, :invalid_journal_record}
@@ -84,6 +87,16 @@ defmodule JasminEx.Messaging.StateStoreJournal do
 
   defp maybe_put_dispatched_at(payload, dispatched_at_ms),
     do: Map.put(payload, "dispatched_at_ms", dispatched_at_ms)
+
+  defp maybe_put_copy(payload, nil), do: payload
+  defp maybe_put_copy(payload, copy), do: Map.put(payload, "copy", copy)
+
+  defp decode_copy(map) do
+    case Map.get(map, "copy") do
+      copy when is_nil(copy) or is_binary(copy) -> {:ok, copy}
+      _other -> {:error, :invalid_journal_record}
+    end
+  end
 
   defp decode_dispatched_at(map) do
     case Map.get(map, "dispatched_at_ms") do

@@ -1,10 +1,14 @@
 defmodule JasminEx.MtSubmitPipeline do
   @moduledoc false
 
+  alias JasminEx.MtSubmitPipeline.IdempotentSubmit
   alias JasminEx.MtSubmitPipeline.Production
 
   @order [:validate, :intercept, :route, :qos, :bill, :prepare, :dispatch]
   @optional [:intercept, :qos, :bill]
+
+  def submit(input, %{idempotency_key_digest: digest} = opts) when is_binary(digest),
+    do: IdempotentSubmit.submit(input, opts)
 
   def submit(input, opts) when is_map(opts) do
     run(input, Production.stages(opts))

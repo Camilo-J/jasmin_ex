@@ -14,6 +14,7 @@ defmodule JasminEx.Application do
   alias JasminEx.Messaging.RabbitMQ.Supervisor, as: MessagingSupervisor
   alias JasminEx.Messaging.RabbitMQ.TopicPublisher
   alias JasminEx.MtSubmitPipeline.ConcatReference.Redix, as: ConcatReferenceRedix
+  alias JasminEx.MtSubmitPipeline.Idempotency.Redix, as: IdempotencyRedix
   alias JasminEx.Routing.Config, as: RoutingConfig
   alias JasminEx.Routing.Router
   alias JasminEx.Smpp.ConnectorSupervisor
@@ -251,6 +252,14 @@ defmodule JasminEx.Application do
                options,
                :concat_reference,
                ConcatReferenceRedix.store(state_store_config)
+             ),
+           idempotency:
+             Keyword.get(options, :idempotency, IdempotencyRedix.store(state_store_config)),
+           journal_store:
+             Keyword.get(
+               options,
+               :journal_store,
+               {StateStore, StateStore.context(state_store_config)}
              )
          ] ++ http_dlr_dependencies(dlr_options)}
       ]

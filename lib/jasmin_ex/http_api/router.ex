@@ -50,6 +50,7 @@ defmodule JasminEx.HttpApi.Router do
     with {:ok, conn, user, params} <- read_authenticated_form(conn, @send_keys),
          {:ok, dlr} <- DlrRequest.normalize(params),
          :ok <- DlrRequest.authorize(dlr, user),
+         {:ok, digest} <- idempotency_key_digest(conn),
          :ok <- require_dlr_available(opts, dlr),
          :ok <- require_publisher(opts.queue),
          {:ok, input} <- pipeline_input(user, params) do
@@ -69,11 +70,41 @@ defmodule JasminEx.HttpApi.Router do
           :dlr_clock
         ])
         |> Map.put(:dlr_request, dlr)
+        |> put_idempotency(opts, digest)
 
       {conn, pipeline(opts).submit(input, pipeline_opts)}
     else
       {:error, reason} -> {conn, {:error, reason}}
     end
+  end
+
+  defp idempotency_key_digest(conn) do
+    case Plug.Conn.get_req_header(conn, "idempotency-key") do
+      [] -> {:ok, nil}
+      [key] -> key |> trim_optional_whitespace() |> digest()
+      _repeated -> {:error, :invalid_idempotency_key}
+    end
+  end
+
+  defp trim_optional_whitespace(key), do: Regex.replace(~r/\A[ \t]+|[ \t]+\z/, key, "")
+
+  defp digest(key) when byte_size(key) in 1..255 do
+    if visible_ascii?(key),
+      do: {:ok, :crypto.hash(:sha256, key)},
+      else: {:error, :invalid_idempotency_key}
+  end
+
+  defp digest(_key), do: {:error, :invalid_idempotency_key}
+
+  defp visible_ascii?(key), do: Enum.all?(:binary.bin_to_list(key), &(&1 in 0x21..0x7E))
+
+  defp put_idempotency(pipeline_opts, _opts, nil), do: pipeline_opts
+
+  defp put_idempotency(pipeline_opts, opts, digest) do
+    opts
+    |> Map.take([:idempotency, :idempotency_ttl_ms, :idempotency_clock, :journal_store])
+    |> Map.merge(pipeline_opts)
+    |> Map.put(:idempotency_key_digest, digest)
   end
 
   defp read_authenticated_form(conn, allowed) do
