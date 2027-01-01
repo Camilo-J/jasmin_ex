@@ -28,6 +28,19 @@ defmodule JasminEx.StateStore.RedixTest do
     assert_received {:command, ["DEL", _physical_key], 25}
   end
 
+  test "creates a key only when it is absent" do
+    assert StateStoreRedix.put_new(context({:ok, "OK"}), "key", "value", 50) == :ok
+    assert_received {:command, ["SET", _physical_key, "value", "PX", "50", "NX"], 25}
+
+    assert StateStoreRedix.put_new(context({:ok, nil}), "key", "value", 50) == :exists
+
+    assert StateStoreRedix.put_new(context({:error, :timeout}), "key", "value", 50) ==
+             {:ambiguous, {:store, :timeout}}
+
+    assert StateStoreRedix.put_new(context({:error, :noproc}), "key", "value", 50) ==
+             {:error, {:store, :unavailable}}
+  end
+
   test "keeps unavailable and protocol failures confirmed while mutation timeouts are ambiguous" do
     assert StateStoreRedix.fetch(context({:error, :noproc}), "key") ==
              {:error, {:store, :unavailable}}

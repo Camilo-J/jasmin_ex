@@ -161,6 +161,63 @@ CPU, memory, alarms, confirms, redeliveries, and recovery. The measurement
 helper records those values with the run. Missing metrics remain incomplete
 validation and forbid any fitness claim.
 
+## SMPP connector options
+
+Connectors are listed under `config :jasmin_ex, :smpp_connectors`. Next to the host and credentials, three options control how a connector drains its work queue. An invalid value stops the application at startup.
+
+| Option | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `submit_window` | integer from 1 to 100 | `10` | Messages that may await their SMSC response at once, over the connector's single SMPP connection. |
+| `submit_throughput` | positive number | `nil` (no limit) | Messages per second, evenly spaced. |
+| `submit_validity` | positive integer, seconds | `86400` (24 hours) | How long after acceptance a message may still be sent. |
+
+Two connectors that share one SMSC account can keep individual and campaign traffic apart:
+
+```elixir
+account = [
+  host: ~c"smsc.example",
+  port: 2775,
+  system_id: "shared-account",
+  password: System.fetch_env!("SMPP_PASSWORD"),
+  system_type: "",
+  bind_as: :transceiver,
+  dlr_correlation_group: "shared-account"
+]
+
+config :jasmin_ex, :smpp_connectors, [
+  account ++
+    [connector_id: "individual", submit_window: 10, submit_throughput: 20, submit_validity: 3_600],
+  account ++
+    [connector_id: "campaign", submit_window: 10, submit_throughput: 30, submit_validity: 86_400]
+]
+```
+
+- The limits add up. The SMSC sees one account, so here the two connectors together must stay within an account limit of 50 messages per second.
+- The same `dlr_correlation_group` lets a delivery receipt that arrives on either connector reach its message.
+- A limit applies to one gateway process. When several gateways run the same connector, each applies it on its own, so divide the account limit among them.
+
+With a window above 1, messages are not sent in queue order, and neither are the segments of one long message. Their concatenation headers carry the order, so handsets reassemble them. Use `submit_window: 1` when the order on the wire matters.
+
+### Rate, retries and validity
+
+Duplicates, expired messages and replays of an already answered message do not use up rate.
+
+| SMSC answer or failure | What happens |
+| --- | --- |
+| `ESME_RTHROTTLED` | Retried until the validity ends. The whole connector also pauses for 1 second, doubling up to 10 seconds while throttling continues, and back to 1 second after 10 seconds without it. |
+| `ESME_RMSGQFUL`, or a message certainly not written (disconnected, unbinding) | Retried until the validity ends. |
+| `ESME_RSYSERR` | Retried up to `max_attempts`, then rejected. |
+| Any other rejection | Final. |
+| No answer after the write | Quarantined as unresolved; never resent. |
+
+Retries go through the wait queue. A retry that does not use up attempts raises both `attempt` and `max_attempts` of the envelope, so the number of attempts left stays the same.
+
+Validity is counted from acceptance and uses the value of the connector chosen for the message, so changing the option affects messages accepted afterwards. An expired message is never sent, neither first nor on a retry. It is quarantined, and its DLR callback reports `FAILED` with reason `VALIDITY_EXPIRED`.
+
+### Upgrading
+
+Earlier versions wrote a 60 second expiry into every message and only consulted it before a retry. It is now enforced on the first attempt too, so drain the connector work and wait queues before upgrading: a message still queued after that minute would be reported as `VALIDITY_EXPIRED` instead of being sent. Do not run old and new gateways on the same queues, because only the new ones create journal records atomically.
+
 ## HTTP send encoding
 
 `POST /send` encodes or validates the short message **before** routing, DLR

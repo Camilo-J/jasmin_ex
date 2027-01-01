@@ -62,6 +62,7 @@ defmodule JasminEx.HttpApi.Router do
           :id_fun,
           :concat,
           :max_segments,
+          :submit_validity,
           :concat_reference,
           :concat_reference_ttl_ms,
           :concat_reference_clock,

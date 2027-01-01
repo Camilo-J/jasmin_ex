@@ -4,6 +4,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
   alias JasminEx.Messaging.{Envelope, SettlementJournal, StateStoreJournal}
   alias JasminEx.Messaging.RabbitMQ.{Config, Connection, ConnectorWorker}
   alias JasminEx.Smpp.PDU.Tlv
+  alias JasminEx.Smpp.SubmitLimiter
 
   @future "2099-01-01T00:00:00Z"
   @past "2020-01-01T00:00:00Z"
@@ -13,6 +14,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       true = :ets.insert(table, {key, value, ttl_ms})
       :ok
     end
+
+    def put_new(table, key, value, ttl_ms),
+      do: if(:ets.insert_new(table, {key, value, ttl_ms}), do: :ok, else: :exists)
 
     def fetch(table, key) do
       case :ets.lookup(table, key) do
@@ -25,6 +29,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
   defmodule FailingStore do
     def put(a, _k, _v, _t) when is_pid(a), do: Agent.get_and_update(a, &List.pop_at(&1, 0))
     def put(_table, _key, _value, _ttl_ms), do: {:error, :unavailable}
+    def put_new(context, key, value, ttl_ms), do: put(context, key, value, ttl_ms)
     def fetch(_table, _key), do: :missing
   end
 
@@ -49,6 +54,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
   end
 
   defmodule ScriptedJournalStore do
+    def put_new(context, key, value, ttl_ms), do: put(context, key, value, ttl_ms)
+
     def put({table, script}, key, value, ttl_ms) do
       Agent.get_and_update(script, fn
         [result | rest] ->
@@ -522,7 +529,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       assert {:republish, {:retry, next}} = find(events, :republish)
       assert next.attempt == 2
       assert next.gateway_id == "gw-retry"
-      assert next.max_attempts == 3
+      assert next.max_attempts == 4
       assert next.expires_at == @future
       refute Enum.any?(events, &match?({:republish, {:quarantine, _, _}}, &1))
 
@@ -541,9 +548,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
     end
   end
 
-  test "does not retry exhausted attempt or expired envelopes", %{config: config} do
+  test "does not retry expired envelopes, whatever attempts remain", %{config: config} do
     for {overrides, result} <- [
-          {%{gateway_id: "gw-max", attempt: 3, max_attempts: 3, expires_at: @future},
+          {%{gateway_id: "gw-max", attempt: 3, max_attempts: 3, expires_at: @past},
            {:error, :disconnected}},
           {%{gateway_id: "gw-exp", attempt: 1, max_attempts: 3, expires_at: @past},
            {:error, :unbinding}}
@@ -748,7 +755,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
     assert next.attempt == 2
     assert next.submit_sm.short_message === "aGVsbG8="
     assert next.gateway_id == "gw-v1"
-    assert next.max_attempts == 3
+    assert next.max_attempts == 4
 
     # Encoder contract on the captured in-memory retry. The worker does not
     # encode, and this is not an AMQP transport observation. Adapter
@@ -978,14 +985,13 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
         gateway_id: "gw-child",
         attempt: 3,
         max_attempts: 3,
-        expires_at: @future,
+        expires_at: @past,
         segment: segment
       })
 
     assert :ok = Fake.deliver(agent, payload)
     assert ConnectorWorker.inflight(worker) == nil
-    assert_received {:submitted, env}
-    assert env.segment == segment
+    refute_received {:submitted, _}
     events = Fake.events(agent)
     assert {:republish, {:quarantine, quarantined, evidence}} = find(events, :republish)
     assert quarantined.gateway_id == "gw-child"
@@ -1105,7 +1111,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
     stop_pair(alpha, beta, agent)
   end
 
-  test "channel down replaces stale classified work and quarantines unresolved redelivery", %{
+  test "channel down replaces stale classified work and replays the remembered response", %{
     config: config
   } do
     {store, _} = journal_store()
@@ -1144,9 +1150,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
 
     refute_received {:submitted, _}
     events = Fake.events(agent)
-    assert {:republish, {:quarantine, env, evidence}} = find(events, :republish)
-    assert env.gateway_id == "gw-down-classified"
-    assert evidence.reason == :unresolved_dispatch
+    refute Enum.any?(events, &match?({:republish, _}, &1))
+    assert {:ack, 2, 2} in events
     stop(worker, agent)
   end
 
@@ -1390,7 +1395,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       stop(worker, agent)
     end
 
-    test "exhausted pre-write failure publishes a failed DLR submit_outcome", %{config: config} do
+    test "an expired envelope publishes a failed DLR submit_outcome", %{config: config} do
       {store, _} = journal_store()
 
       {worker, agent} =
@@ -1410,7 +1415,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
           gateway_id: "gw-prewrite",
           attempt: 3,
           max_attempts: 3,
-          expires_at: @future
+          expires_at: @past
         })
 
       assert :ok = Fake.deliver(agent, payload)
@@ -1421,7 +1426,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       decoded = :json.decode(outcome_payload)
       assert decoded["gateway_id"] == "gw-prewrite"
       assert decoded["outcome"] == "failed"
-      assert decoded["reason"] == "disconnected"
+      assert decoded["reason"] == "VALIDITY_EXPIRED"
       assert decoded["dispatched_at_ms"] == 42_000
       stop(worker, agent)
     end
@@ -1565,7 +1570,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
 
     test "exhausted or expired pre-write failures are quarantined as not sent", %{config: config} do
       for {overrides, result} <- [
-            {%{gateway_id: "gw-seg-max", attempt: 3, max_attempts: 3, expires_at: @future},
+            {%{gateway_id: "gw-seg-max", attempt: 3, max_attempts: 3, expires_at: @past},
              {:error, :disconnected}},
             {%{gateway_id: "gw-seg-exp", attempt: 1, max_attempts: 3, expires_at: @past},
              {:error, :unbinding}}
@@ -1963,6 +1968,363 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
     end
   end
 
+  defmodule BlindStore do
+    def put(table, key, value, ttl_ms), do: JournalStore.put(table, key, value, ttl_ms)
+    def put_new(table, key, value, ttl_ms), do: JournalStore.put_new(table, key, value, ttl_ms)
+
+    # Both racers read before either one creates the record.
+    def fetch(table, key) do
+      if :ets.insert_new(table, {{:read, self(), key}, true, 0}),
+        do: :missing,
+        else: JournalStore.fetch(table, key)
+    end
+  end
+
+  defmodule AmbiguousStore do
+    def put(_context, _key, _value, _ttl_ms), do: :ok
+    def put_new(_context, _key, _value, _ttl_ms), do: {:ambiguous, :timeout}
+    def fetch(_context, _key), do: :missing
+  end
+
+  defmodule RecordingLimiter do
+    use GenServer
+
+    def start_link(test), do: GenServer.start_link(__MODULE__, test)
+    def init(test), do: {:ok, test}
+
+    def handle_call(request, _from, test) do
+      send(test, {:limiter, request})
+      {:reply, :ok, test}
+    end
+  end
+
+  describe "journal creation" do
+    test "two workers racing on one message submit it once", %{config: config} do
+      table = :ets.new(:race, [:set, :public])
+      test = self()
+
+      submit = fn env ->
+        send(test, {:submitted, self(), env.gateway_id})
+
+        receive do
+          :answer -> {:ok, "smsc-race"}
+        end
+      end
+
+      {first, agent} = start_bound(config, "alpha", store: {BlindStore, table}, submit: submit)
+
+      {second, agent2} =
+        start_bound(config, "alpha",
+          store: {BlindStore, table},
+          submit: submit,
+          response_timeout_ms: 300,
+          settle_margin_ms: 0
+        )
+
+      {_envelope, payload} = valid_payload(%{gateway_id: "gw-race", expires_at: @future})
+      assert :ok = Fake.deliver(agent, payload)
+      assert_receive {:submitted, ^first, "gw-race"}
+      assert :ok = Fake.deliver(agent2, payload)
+      assert ConnectorWorker.inflight(second) != nil
+      refute_received {:submitted, _, _}
+
+      send(first, :answer)
+      assert ConnectorWorker.inflight(first) == nil
+      await(fn -> ConnectorWorker.inflight(second) == nil end)
+      assert {:ack, 1, 1} in Fake.events(agent)
+      assert {:ack, 1, 1} in Fake.events(agent2)
+      refute_received {:submitted, _, _}
+      stop(first, agent)
+      stop(second, agent2)
+    end
+
+    test "an ambiguous creation does not send and leaves the message in the broker", %{
+      config: config
+    } do
+      {worker, agent} =
+        start_bound(config, "alpha",
+          store: {AmbiguousStore, nil},
+          submit: fn _ -> flunk("must not send") end
+        )
+
+      {_envelope, payload} = valid_payload(%{gateway_id: "gw-amb", expires_at: @future})
+      assert :ok = Fake.deliver(agent, payload)
+      assert {:basic_deliver, ^payload, _} = ConnectorWorker.inflight(worker)
+      refute Enum.any?(Fake.events(agent), &match?({kind, _, _} when kind == :ack, &1))
+      stop(worker, agent)
+    end
+  end
+
+  describe "a delivery handed over while the first submit awaits its response" do
+    test "is not reported when the response arrives in time, for DLR on and off", %{
+      config: config
+    } do
+      for {dlr_enabled, response, decision} <- [
+            {false, {:ok, "smsc-late"}, :ack},
+            {true, {:ok, "smsc-late"}, :ack},
+            {false, {:error, {:submit_rejected, :ESME_RINVDSTADR}}, :reject}
+          ] do
+        {store, _} = journal_store()
+        test = self()
+
+        submit = fn _ ->
+          send(test, :sending)
+
+          receive do
+            :answer -> response
+          end
+        end
+
+        opts = fn agent ->
+          [
+            store: store,
+            submit: submit,
+            dlr_enabled: dlr_enabled,
+            dlr_publisher: dlr_publisher(agent, :ok),
+            republish: republish_ok(agent),
+            response_timeout_ms: 300,
+            settle_margin_ms: 0
+          ]
+        end
+
+        {first, agent} = start_bound(config, "alpha", opts)
+        {second, agent2} = start_bound(config, "alpha", opts)
+        {_envelope, payload} = valid_payload(%{gateway_id: "gw-hand", expires_at: @future})
+        assert :ok = Fake.deliver(agent, payload)
+        assert_receive :sending
+        assert :ok = Fake.deliver(agent2, payload)
+        assert ConnectorWorker.inflight(second) != nil
+        send(first, :answer)
+        await(fn -> ConnectorWorker.inflight(second) == nil end)
+
+        events = Fake.events(agent2)
+        assert Enum.any?(events, &(is_tuple(&1) and elem(&1, 0) == decision))
+        refute Enum.any?(events, &match?({:republish, _}, &1))
+        refute Enum.any?(events, &match?({:dlr_publish, "dlr.submit_outcome", _}, &1))
+        refute_received :sending
+        stop(first, agent)
+        stop(second, agent2)
+      end
+    end
+
+    test "is quarantined only after the response time when no answer ever comes", %{
+      config: config
+    } do
+      {store, _} = journal_store()
+      first = SettlementJournal.dispatching("gw-lost", 1, System.system_time(:millisecond), nil)
+      assert :ok = StateStoreJournal.write(store, first, 60_000)
+      started = System.monotonic_time(:millisecond)
+
+      {worker, agent} =
+        start_bound(config, "alpha", fn agent ->
+          [
+            store: store,
+            submit: fn _ -> flunk("must not send") end,
+            republish: republish_ok(agent),
+            response_timeout_ms: 150,
+            settle_margin_ms: 50
+          ]
+        end)
+
+      {_envelope, payload} = valid_payload(%{gateway_id: "gw-lost", expires_at: @future})
+      assert :ok = Fake.deliver(agent, payload)
+      assert ConnectorWorker.inflight(worker) != nil
+      refute Enum.any?(Fake.events(agent), &match?({:republish, _}, &1))
+      await(fn -> ConnectorWorker.inflight(worker) == nil end)
+      assert System.monotonic_time(:millisecond) - started >= 190
+      assert {:republish, {:quarantine, _, evidence}} = find(Fake.events(agent), :republish)
+      assert evidence.reason == :unresolved_dispatch
+      stop(worker, agent)
+    end
+
+    test "bind loss is handled at once and returns the delivery to the broker", %{config: config} do
+      {store, _} = journal_store()
+      first = SettlementJournal.dispatching("gw-wait", 1, System.system_time(:millisecond), nil)
+      assert :ok = StateStoreJournal.write(store, first, 60_000)
+
+      {worker, agent} =
+        start_bound(config, "alpha", fn agent ->
+          [
+            store: store,
+            submit: fn _ -> flunk("must not send") end,
+            republish: republish_ok(agent),
+            response_timeout_ms: 60_000
+          ]
+        end)
+
+      {_envelope, payload} = valid_payload(%{gateway_id: "gw-wait", expires_at: @future})
+      assert :ok = Fake.deliver(agent, payload)
+      send(worker, {:smpp_bind_lost, "alpha", :tcp_closed})
+      assert ConnectorWorker.inflight(worker) == nil
+      events = Fake.events(agent)
+      assert {:close_channel, 1} in events
+      refute Enum.any?(events, &match?({:ack, _, _}, &1))
+      refute Enum.any?(events, &match?({:republish, _}, &1))
+      assert {:ok, %{state: :dispatching}} = StateStoreJournal.read(store, "gw-wait", 1)
+      stop(worker, agent)
+    end
+  end
+
+  describe "temporary carrier errors" do
+    test "throttled, full queue and unwritten submits retry past max_attempts", %{
+      config: config
+    } do
+      for {result, reason, pause?} <- [
+            {{:error, {:submit_rejected, :ESME_RTHROTTLED}}, "throttled", true},
+            {{:error, {:submit_rejected, :ESME_RMSGQFUL}}, "queue_full", false},
+            {{:error, :disconnected}, "disconnected", false},
+            {{:error, :unbinding}, "unbinding", false}
+          ] do
+        {store, _} = journal_store()
+        {:ok, limiter} = RecordingLimiter.start_link(self())
+
+        {worker, agent} =
+          start_bound(config, "alpha", fn agent ->
+            [
+              store: store,
+              submit: fn _ -> result end,
+              republish: republish_ok(agent),
+              limiter: limiter,
+              dlr_enabled: true,
+              dlr_publisher: dlr_publisher(agent, :ok)
+            ]
+          end)
+
+        {_envelope, payload} =
+          valid_payload(%{gateway_id: "gw-tmp", attempt: 3, max_attempts: 3, expires_at: @future})
+
+        assert :ok = Fake.deliver(agent, payload)
+        assert ConnectorWorker.inflight(worker) == nil
+        events = Fake.events(agent)
+        assert {:republish, {:retry, next}} = find(events, :republish)
+        assert {next.attempt, next.max_attempts} == {4, 4}
+        assert {:ack, 1, 1} in events
+        refute Enum.any?(events, &match?({:dlr_publish, _, _}, &1))
+
+        assert {:ok, %{state: :not_sent, evidence: %{"reason" => ^reason}}} =
+                 StateStoreJournal.read(store, "gw-tmp", 3)
+
+        assert_received {:limiter, {:acquire, _}}
+
+        if pause?,
+          do: assert_received({:limiter, :throttled}),
+          else: refute_received({:limiter, :throttled})
+
+        stop(worker, agent)
+      end
+    end
+
+    test "a system error is retried up to max_attempts and then rejected", %{config: config} do
+      result = {:error, {:submit_rejected, :ESME_RSYSERR}}
+
+      for {attempt, retried?} <- [{1, true}, {2, true}, {3, false}] do
+        {store, _} = journal_store()
+
+        {worker, agent} =
+          start_bound(config, "alpha", fn agent ->
+            [
+              store: store,
+              submit: fn _ -> result end,
+              republish: republish_ok(agent),
+              dlr_enabled: true,
+              dlr_publisher: dlr_publisher(agent, :ok)
+            ]
+          end)
+
+        {_envelope, payload} =
+          valid_payload(%{gateway_id: "gw-sys", attempt: attempt, expires_at: @future})
+
+        assert :ok = Fake.deliver(agent, payload)
+        assert ConnectorWorker.inflight(worker) == nil
+        events = Fake.events(agent)
+
+        if retried? do
+          assert {:republish, {:retry, next}} = find(events, :republish)
+          assert {next.attempt, next.max_attempts} == {attempt + 1, 3}
+          refute Enum.any?(events, &match?({:dlr_publish, _, _}, &1))
+        else
+          assert {:reject, 1, 1, [requeue: false]} in events
+          assert {:dlr_publish, "dlr.submit_sm_resp", _} = find(events, :dlr_publish)
+          refute Enum.any?(events, &match?({:republish, _}, &1))
+        end
+
+        stop(worker, agent)
+      end
+    end
+  end
+
+  describe "validity" do
+    test "an expired message is never sent, takes no rate and fails as VALIDITY_EXPIRED", %{
+      config: config
+    } do
+      for attempt <- [1, 2] do
+        {store, _} = journal_store()
+        {:ok, limiter} = RecordingLimiter.start_link(self())
+
+        {worker, agent} =
+          start_bound(config, "alpha", fn agent ->
+            [
+              store: store,
+              submit: fn _ -> flunk("an expired message must not be sent") end,
+              republish: republish_ok(agent),
+              limiter: limiter,
+              dlr_enabled: true,
+              dlr_publisher: dlr_publisher(agent, :ok)
+            ]
+          end)
+
+        {_envelope, payload} =
+          valid_payload(%{gateway_id: "gw-old", attempt: attempt, expires_at: @past})
+
+        assert :ok = Fake.deliver(agent, payload)
+        assert ConnectorWorker.inflight(worker) == nil
+        events = Fake.events(agent)
+        assert {:republish, {:quarantine, _, evidence}} = find(events, :republish)
+        assert evidence.reason == :validity_expired
+        assert {:dlr_publish, "dlr.submit_outcome", json} = find(events, :dlr_publish)
+
+        assert %{"outcome" => "failed", "reason" => "VALIDITY_EXPIRED"} = :json.decode(json)
+        assert {:ack, 1, 1} in events
+        refute_received {:limiter, _}
+
+        assert {:ok, %{state: :not_sent}} = StateStoreJournal.read(store, "gw-old", attempt)
+        stop(worker, agent)
+      end
+    end
+
+    test "a message turned away by the limiter as expired is not sent", %{config: config} do
+      {store, _} = journal_store()
+      {:ok, limiter} = SubmitLimiter.start_link(throughput: 0.001)
+      assert SubmitLimiter.acquire(limiter) == :ok
+
+      {worker, agent} =
+        start_bound(config, "alpha", fn agent ->
+          [
+            store: store,
+            submit: fn _ -> flunk("must not send") end,
+            republish: republish_ok(agent),
+            limiter: limiter
+          ]
+        end)
+
+      expires_at = DateTime.utc_now() |> DateTime.add(100, :millisecond) |> DateTime.to_iso8601()
+      {_envelope, payload} = valid_payload(%{gateway_id: "gw-soon", expires_at: expires_at})
+      assert :ok = Fake.deliver(agent, payload)
+      assert ConnectorWorker.inflight(worker) == nil
+      assert {:republish, {:quarantine, _, evidence}} = find(Fake.events(agent), :republish)
+      assert evidence.reason == :validity_expired
+      stop(worker, agent)
+    end
+  end
+
+  defp await(fun, tries \\ 400) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("condition never held")
+      true -> Process.sleep(5) && await(fun, tries - 1)
+    end
+  end
+
   defp dlr_publisher(agent, result) do
     fn routing_key, payload ->
       Fake.record(agent, {:dlr_publish, routing_key, payload})
@@ -2006,7 +2368,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
           attempt: 1,
           max_attempts: 3,
           enqueued_at: "2026-08-01T15:00:00Z",
-          expires_at: "2026-08-02T15:00:00Z",
+          expires_at: @future,
           submit_sm: %{
             source_addr: "+12025550100",
             destination_addr: "+12025550101",

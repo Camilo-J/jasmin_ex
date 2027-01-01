@@ -956,6 +956,63 @@ defmodule JasminEx.MtSubmitPipelineTest do
     {router, FakeQueue.start(Keyword.get(opts, :queue_reply, :ok))}
   end
 
+  describe "validity" do
+    @tag :tmp_dir
+    test "comes from the routed connector, for single and multipart messages", %{
+      tmp_dir: tmp_dir
+    } do
+      for {content, count} <- [{"hello", 1}, {String.duplicate("a", 300), 2}] do
+        {router, queue} = start_pipeline(tmp_dir, file: "validity-#{count}.json")
+
+        opts =
+          router
+          |> opts(queue, "mid-validity")
+          |> Map.merge(%{
+            reference_allocator: fn -> {:ok, 7} end,
+            submit_validity: %{"smpp-t" => 600, "other" => 5}
+          })
+
+        assert {:ok, _} = MtSubmitPipeline.submit(%{valid_input() | content: content}, opts)
+        envelopes = FakeQueue.envelopes(queue)
+        assert length(envelopes) == count
+        for envelope <- envelopes, do: assert(lifetime_s(envelope) == 600)
+      end
+    end
+
+    @tag :tmp_dir
+    test "defaults to 24 hours", %{tmp_dir: tmp_dir} do
+      {router, queue} = start_pipeline(tmp_dir)
+      assert {:ok, _} = MtSubmitPipeline.submit(valid_input(), opts(router, queue, "mid-default"))
+      assert [envelope] = FakeQueue.envelopes(queue)
+      assert lifetime_s(envelope) == 86_400
+    end
+
+    @tag :tmp_dir
+    test "keeps the callback registration for the validity and the DLR lifetime", %{
+      tmp_dir: tmp_dir
+    } do
+      {router, queue} = start_pipeline(tmp_dir)
+      {store, log} = dlr_store()
+      dlr = dlr_request!(%{"dlr" => "yes", "dlr-url" => "http://example.com/dlr"})
+
+      opts =
+        router
+        |> dlr_opts(queue, "mid-hold", store, log, dlr)
+        |> Map.put(:submit_validity, %{"smpp-t" => 86_400})
+
+      assert {:ok, "mid-hold"} = MtSubmitPipeline.submit(valid_input(), opts)
+      assert {:ok, record} = DlrMap.fetch_request(store, "mid-hold", {DlrClock, 1_000})
+      assert record.expiry_s == 10_800
+      assert record.expires_at_ms == 1_000 + (10_800 + 86_400) * 1_000
+    end
+  end
+
+  defp lifetime_s(envelope) do
+    {:ok, from, _} = DateTime.from_iso8601(envelope.enqueued_at)
+    {:ok, to, _} = DateTime.from_iso8601(envelope.expires_at)
+    DateTime.diff(to, from)
+  end
+
   defp opts(router, queue, message_id) do
     %{router: router, queue: {FakeQueue, queue}, id_fun: fn -> message_id end}
   end

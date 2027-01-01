@@ -416,6 +416,7 @@ defmodule JasminEx.Dlr.E2ETest do
       password: "pw",
       system_type: "type",
       bind_as: :transceiver,
+      submit_window: 1,
       reconnect_base_ms: 50,
       reconnect_cap_ms: 50,
       reconnect_jitter: false,

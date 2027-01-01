@@ -16,8 +16,10 @@ defmodule JasminEx.Messaging.Envelope do
   transport does not validate SAR, UDHI, or other PDU semantics.
 
   Segment `message_id` is the parent HTTP message identity. `gateway_id` is the
-  child journal key; callers must allocate a unique child id. Retry increments
-  `attempt` only and never treats a segment index as an attempt.
+  child journal key; callers must allocate a unique child id. A retry increments
+  `attempt` and never treats a segment index as an attempt. A retry that must not
+  use up the attempts left increments `max_attempts` with it, because the journal
+  key needs a new attempt number while the wire format stays the same.
   """
 
   @v1 1
@@ -61,6 +63,10 @@ defmodule JasminEx.Messaging.Envelope do
   end
 
   def retry(_envelope), do: {:error, :invalid_envelope}
+
+  @doc "A retry that leaves as many attempts as before."
+  def retry_keeping_attempts(%__MODULE__{} = envelope),
+    do: retry(%{envelope | max_attempts: envelope.max_attempts + 1})
 
   def encode(%__MODULE__{} = envelope) do
     case envelope.segment do

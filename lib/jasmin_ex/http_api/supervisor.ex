@@ -33,6 +33,7 @@ defmodule JasminEx.HttpApi.Supervisor do
     dlr_config = Keyword.get(opts, :dlr_config)
     idempotency = Keyword.get(opts, :idempotency)
     journal_store = Keyword.get(opts, :journal_store)
+    submit_validity = Keyword.get(opts, :submit_validity, %{})
 
     Supervisor.init(
       [
@@ -54,7 +55,8 @@ defmodule JasminEx.HttpApi.Supervisor do
                 dlr_config: dlr_config,
                 idempotency: idempotency,
                 idempotency_ttl_ms: config.idempotency_ttl_s * 1_000,
-                journal_store: journal_store
+                journal_store: journal_store,
+                submit_validity: submit_validity
               }},
            scheme: :http,
            port: config.port,

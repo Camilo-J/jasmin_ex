@@ -16,6 +16,7 @@ defmodule JasminEx.Smpp.FakeSMSC do
       `inject_bind_resp/2` to simulate SMSC auth failures)
     * `:withhold`             — drop all responses for that command
     * `:close`                — close the socket on arrival
+    * `{:delay_reply, ms}`    — respond with `:ESME_ROK` after `ms`
 
   ## Limitations
 
@@ -196,6 +197,8 @@ defmodule JasminEx.Smpp.FakeSMSC do
   end
 
   @impl true
+  def handle_info({:delayed_reply, pdu}, state), do: {:noreply, reply_to(state, pdu, :ESME_ROK)}
+
   def handle_info({:tcp, sock, data}, state) when state.conn == sock do
     new_state = consume_bytes(state, data)
 
@@ -343,6 +346,11 @@ defmodule JasminEx.Smpp.FakeSMSC do
   end
 
   defp apply_action(state, %PDU{} = pdu, :auto_reply), do: reply_to(state, pdu, :ESME_ROK)
+
+  defp apply_action(state, %PDU{} = pdu, {:delay_reply, delay_ms}) do
+    Process.send_after(self(), {:delayed_reply, pdu}, delay_ms)
+    state
+  end
 
   defp apply_action(state, %PDU{} = pdu, {:reply_status, status}),
     do: reply_to(state, pdu, status)

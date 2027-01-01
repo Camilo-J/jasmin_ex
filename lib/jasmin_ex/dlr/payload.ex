@@ -53,7 +53,7 @@ defmodule JasminEx.Dlr.Payload do
         |> put_evidence("message_status", Map.get(submit, :status))
       end
 
-    aggregate_root(aggregate, 1, status, nil, segments)
+    aggregate_root(aggregate, 1, status, aggregate.acceptance.reason, segments)
   end
 
   @doc "Submission acceptance (level 1) payload for a single-segment message."

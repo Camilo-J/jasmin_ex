@@ -76,6 +76,25 @@ defmodule JasminEx.HttpApi.ApplicationTest do
     refute Keyword.has_key?(no_smpp, :dlr_config)
   end
 
+  test "hands each connector's validity to the HTTP pipeline" do
+    children =
+      Application.children(
+        smpp_connectors: [
+          [connector_id: "fast", submit_validity: 60],
+          [connector_id: "plain"]
+        ],
+        http_api: [enabled: true, port: 0]
+      )
+
+    {HttpSupervisor, opts} = List.last(children)
+    assert opts[:submit_validity] == %{"fast" => 60, "plain" => 86_400}
+
+    assert {:ok, {_flags, [_metrics, %{start: {Bandit, :start_link, [[{:plug, plug} | _]]}}]}} =
+             HttpSupervisor.init(opts)
+
+    assert {_router, %{submit_validity: %{"fast" => 60}}} = plug
+  end
+
   test "rejects malformed HTTP multipart configuration before assembling children" do
     assert_raise ArgumentError, "HTTP API concat must be :udh or :sar", fn ->
       Application.children(http_api: [enabled: true, concat: :invalid])

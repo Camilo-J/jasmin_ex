@@ -32,6 +32,7 @@ defmodule JasminEx.Messaging.RabbitMQ.TelemetryTest do
 
   defmodule JournalStore do
     def put(t, k, v, ttl), do: :ets.insert(t, {k, v, ttl}) && :ok
+    def put_new(t, k, v, ttl), do: if(:ets.insert_new(t, {k, v, ttl}), do: :ok, else: :exists)
 
     def fetch(t, k) do
       case :ets.lookup(t, k) do
@@ -173,12 +174,12 @@ defmodule JasminEx.Messaging.RabbitMQ.TelemetryTest do
     deliver(worker, %{gateway_id: "gw-retry"})
     {_, retry} = event([:retry])
     assert retry.gateway_id == "gw-retry" and retry.attempt == 1
-    deliver(worker, %{gateway_id: "gw-q", attempt: 3, max_attempts: 3})
+    deliver(worker, %{gateway_id: "gw-q", expires_at: "2020-01-01T00:00:00Z"})
     {%{depth: depth, age_ms: age}, quiet} = event([:quarantine])
     assert depth >= 1 and age >= 0
     refute quiet.alarm
     refute_secrets(quiet)
-    deliver(worker, %{gateway_id: "gw-al", attempt: 3, max_attempts: 3})
+    deliver(worker, %{gateway_id: "gw-al", expires_at: "2020-01-01T00:00:00Z"})
     {%{depth: observed}, alarmed} = event([:quarantine])
     assert observed > 1 and alarmed.alarm and :depth in alarmed.alarms
     refute_secrets(alarmed)

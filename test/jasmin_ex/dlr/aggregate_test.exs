@@ -557,6 +557,43 @@ defmodule JasminEx.Dlr.AggregateTest do
     end
   end
 
+  describe "a segment that expired before it was sent" do
+    test "closes both stages as FAILED with reason VALIDITY_EXPIRED" do
+      agg = Aggregate.new(request_fixture(%{level: 3}), 1_000)
+
+      expired =
+        submit_input(%{
+          outcome: :failed,
+          status: nil,
+          raw_smsc_id: nil,
+          submit_proven: false,
+          uncorrelatable: true,
+          reason: "VALIDITY_EXPIRED"
+        })
+
+      {agg, {:closed, 1, acceptance}} = Aggregate.record_submit(agg, expired, 1_100)
+      {:ok, payload} = Aggregate.encode(agg)
+      {:ok, agg} = Aggregate.decode(payload)
+      {agg, {:closed, 2, delivery}} = Aggregate.evaluate_delivery(agg, 1_100)
+
+      for callback <- [acceptance, delivery] do
+        assert %{"status" => "FAILED", "reason" => "VALIDITY_EXPIRED"} = callback
+      end
+
+      assert agg.delivery.reason == "VALIDITY_EXPIRED"
+    end
+
+    test "other submission failures carry no reason" do
+      agg = Aggregate.new(request_fixture(%{level: 3}), 1_000)
+      failed = submit_input(%{outcome: :failed, status: "ESME_RINVDSTADR", raw_smsc_id: nil})
+      {agg, {:closed, 1, acceptance}} = Aggregate.record_submit(agg, failed, 1_100)
+      {_agg, {:closed, 2, delivery}} = Aggregate.evaluate_delivery(agg, 1_100)
+
+      refute Map.has_key?(acceptance, "reason")
+      refute Map.has_key?(delivery, "reason")
+    end
+  end
+
   defp request_fixture(overrides) do
     Map.merge(
       %{

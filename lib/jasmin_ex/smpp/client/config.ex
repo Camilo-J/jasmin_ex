@@ -1,11 +1,26 @@
 defmodule JasminEx.Smpp.Client.Config do
-  @moduledoc false
+  @moduledoc """
+  Validated connector options.
+
+  Three of them control submission from the connector's work queue:
+
+    * `:submit_window` - messages that may await their SMSC response at once,
+      1 to 100, default 10.
+    * `:submit_throughput` - messages per second, a positive number. The default
+      `nil` sets no limit.
+    * `:submit_validity` - seconds after acceptance during which a message may
+      still be sent, default 86400. The value is written into the message when it
+      is accepted, so a change affects messages accepted afterwards.
+  """
 
   alias JasminEx.Smpp.Client.ReconnectPolicy
 
   @default_heartbeat_ms 30_000
   @default_response_timeout_ms 5_000
   @default_dlr_window_s 3_600
+  @default_submit_window 10
+  @max_submit_window 100
+  @default_submit_validity_s 86_400
 
   @enforce_keys [
     :connector_id,
@@ -25,7 +40,13 @@ defmodule JasminEx.Smpp.Client.Config do
     :dlr_closed_retention,
     :dlr_correlation_group
   ]
-  defstruct @enforce_keys ++ [dlr_publisher: nil]
+  defstruct @enforce_keys ++
+              [
+                dlr_publisher: nil,
+                submit_window: @default_submit_window,
+                submit_throughput: nil,
+                submit_validity: @default_submit_validity_s
+              ]
 
   @type t :: %__MODULE__{
           connector_id: String.t(),
@@ -44,7 +65,10 @@ defmodule JasminEx.Smpp.Client.Config do
           dlr_deadline: pos_integer(),
           dlr_closed_retention: pos_integer(),
           dlr_correlation_group: String.t(),
-          dlr_publisher: {module(), term()} | nil
+          dlr_publisher: {module(), term()} | nil,
+          submit_window: pos_integer(),
+          submit_throughput: number() | nil,
+          submit_validity: pos_integer()
         }
 
   @spec new!(keyword()) :: t()
@@ -76,8 +100,45 @@ defmodule JasminEx.Smpp.Client.Config do
       dlr_closed_retention: dlr_window!(opts, :dlr_closed_retention),
       dlr_correlation_group:
         correlation_group!(Keyword.get(opts, :dlr_correlation_group, connector_id)),
-      dlr_publisher: dlr_publisher!(Keyword.get(opts, :dlr_publisher))
+      dlr_publisher: dlr_publisher!(Keyword.get(opts, :dlr_publisher)),
+      submit_window: submit_window!(opts),
+      submit_throughput: submit_throughput!(Keyword.get(opts, :submit_throughput)),
+      submit_validity: submit_validity!(opts)
     }
+  end
+
+  def max_submit_window, do: @max_submit_window
+
+  def default_submit_validity_s, do: @default_submit_validity_s
+
+  @spec submit_validity!(keyword()) :: pos_integer()
+  def submit_validity!(opts) do
+    case Keyword.get(opts, :submit_validity, @default_submit_validity_s) do
+      value when is_integer(value) and value > 0 ->
+        value
+
+      value ->
+        raise ArgumentError, ":submit_validity must be a positive integer, got: #{inspect(value)}"
+    end
+  end
+
+  defp submit_window!(opts) do
+    case Keyword.get(opts, :submit_window, @default_submit_window) do
+      value when is_integer(value) and value in 1..@max_submit_window ->
+        value
+
+      value ->
+        raise ArgumentError,
+              ":submit_window must be an integer from 1 to #{@max_submit_window}, got: #{inspect(value)}"
+    end
+  end
+
+  defp submit_throughput!(nil), do: nil
+  defp submit_throughput!(value) when is_number(value) and value > 0, do: value
+
+  defp submit_throughput!(value) do
+    raise ArgumentError,
+          ":submit_throughput must be a positive number or nil, got: #{inspect(value)}"
   end
 
   @doc """

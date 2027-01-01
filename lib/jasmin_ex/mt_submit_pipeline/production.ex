@@ -13,13 +13,13 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   alias JasminEx.Routing
   alias JasminEx.Routing.Routable
   alias JasminEx.Routing.RouteTable
+  alias JasminEx.Smpp.Client.Config, as: ConnectorConfig
   alias JasminEx.Smpp.PDU.Coding
   alias JasminEx.Smpp.PDU.Tlv
 
   @allowed_keys MapSet.new([:uid, :to, :from, :content, :hex_content, :coding])
   @allowed_coding [0, 1, 2, 3, 8]
   @max_encoded_octets 254
-  @default_ttl_ms 60_000
   @default_max_attempts 3
 
   def stages(opts) when is_map(opts) do
@@ -112,7 +112,7 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   end
 
   def envelope(message, opts \\ %{}) do
-    ttl_ms = Map.get(opts, :ttl_ms, @default_ttl_ms)
+    ttl_ms = ttl_ms(message, opts)
     now = DateTime.utc_now()
 
     Envelope.new(%{
@@ -269,12 +269,21 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   defp maybe_put_kw(keyword, _key, nil), do: keyword
   defp maybe_put_kw(keyword, key, value), do: Keyword.put(keyword, key, value)
 
+  defp ttl_ms(message, opts),
+    do: Map.get_lazy(opts, :ttl_ms, fn -> validity_s(message, opts) * 1_000 end)
+
+  defp validity_s(%{connector_id: connector_id}, opts) do
+    opts
+    |> Map.get(:submit_validity, %{})
+    |> Map.get(connector_id, ConnectorConfig.default_submit_validity_s())
+  end
+
   defp segment_count(%{multipart: %{plan: %{count: count}}}), do: count
   defp segment_count(_message), do: 1
 
   defp child_envelopes(message, opts, %{plan: %{segments: segments}}) do
     now = DateTime.utc_now()
-    ttl_ms = Map.get(opts, :ttl_ms, @default_ttl_ms)
+    ttl_ms = ttl_ms(message, opts)
 
     Enum.reduce_while(segments, {:ok, []}, fn segment, {:ok, envelopes} ->
       case child_envelope(message, opts, now, ttl_ms, segment) do
@@ -380,7 +389,8 @@ defmodule JasminEx.MtSubmitPipeline.Production do
             total_segments: segment_count(message),
             deadline_s: windows.deadline_s,
             closed_retention_s: windows.closed_retention_s,
-            expiry_s: DlrConfig.open_ttl_s(config, message.connector_id)
+            expiry_s: DlrConfig.open_ttl_s(config, message.connector_id),
+            hold_s: validity_s(message, opts)
           },
           Map.get(opts, :dlr_clock, {__MODULE__, :system})
         )

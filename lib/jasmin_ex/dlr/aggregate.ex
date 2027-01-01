@@ -228,7 +228,7 @@ defmodule JasminEx.Dlr.Aggregate do
 
     cond do
       Enum.any?(segments, &segment_failed?/1) ->
-        close_delivery(aggregate, "FAILED", nil, now_ms)
+        close_delivery(aggregate, "FAILED", failure_reason(segments), now_ms)
 
       Enum.all?(segments, &segment_delivered?/1) ->
         close_delivery(aggregate, "DELIVERED", nil, now_ms)
@@ -386,7 +386,8 @@ defmodule JasminEx.Dlr.Aggregate do
       outcome: Map.fetch!(input, :outcome),
       status: Map.get(input, :status),
       raw_smsc_id: Map.get(input, :raw_smsc_id),
-      uncorrelatable: Map.get(input, :uncorrelatable, false)
+      uncorrelatable: Map.get(input, :uncorrelatable, false),
+      reason: Map.get(input, :reason)
     }
   end
 
@@ -424,6 +425,13 @@ defmodule JasminEx.Dlr.Aggregate do
     {closed, {:closed, 2, Payload.delivery_from_aggregate(closed, status, reason)}}
   end
 
+  defp failure_reason(segments) do
+    Enum.find_value(segments, fn
+      %{submit: %{reason: reason}} -> reason
+      _segment -> nil
+    end)
+  end
+
   defp segment_failed?(%{delivery: %{classification: :failed}}), do: true
   defp segment_failed?(%{submit: %{outcome: :failed}}), do: true
   defp segment_failed?(_segment), do: false
@@ -453,10 +461,11 @@ defmodule JasminEx.Dlr.Aggregate do
       {aggregate, :open}
     else
       status = acceptance_status(submits)
+      reason = failure_reason(Enum.map(submits, &%{submit: &1}))
 
       closed = %{
         aggregate
-        | acceptance: %{status: :closed, outcome: status, reason: nil, closed_at_ms: now_ms}
+        | acceptance: %{status: :closed, outcome: status, reason: reason, closed_at_ms: now_ms}
       }
 
       {closed, {:closed, 1, Payload.acceptance_from_aggregate(closed, status)}}
@@ -576,7 +585,8 @@ defmodule JasminEx.Dlr.Aggregate do
       "outcome" => Atom.to_string(submit.outcome),
       "status" => encode_nullable(submit.status),
       "raw_smsc_id" => encode_nullable(submit.raw_smsc_id),
-      "uncorrelatable" => submit.uncorrelatable
+      "uncorrelatable" => submit.uncorrelatable,
+      "reason" => encode_nullable(submit.reason)
     }
   end
 
@@ -623,22 +633,26 @@ defmodule JasminEx.Dlr.Aggregate do
   defp decode_submit(nil), do: {:ok, nil}
   defp decode_submit(:null), do: {:ok, nil}
 
-  defp decode_submit(%{
-         "outcome" => outcome_str,
-         "status" => status,
-         "raw_smsc_id" => raw_smsc_id,
-         "uncorrelatable" => uncorrelatable
-       })
+  defp decode_submit(
+         %{
+           "outcome" => outcome_str,
+           "status" => status,
+           "raw_smsc_id" => raw_smsc_id,
+           "uncorrelatable" => uncorrelatable
+         } = map
+       )
        when is_boolean(uncorrelatable) do
     with {:ok, outcome} <- decode_atom(outcome_str, @submit_outcomes),
          {:ok, decoded_status} <- decode_optional_binary(status),
-         {:ok, decoded_smsc_id} <- decode_optional_binary(raw_smsc_id) do
+         {:ok, decoded_smsc_id} <- decode_optional_binary(raw_smsc_id),
+         {:ok, reason} <- decode_optional_binary(map["reason"]) do
       {:ok,
        %{
          outcome: outcome,
          status: decoded_status,
          raw_smsc_id: decoded_smsc_id,
-         uncorrelatable: uncorrelatable
+         uncorrelatable: uncorrelatable,
+         reason: reason
        }}
     end
   end
