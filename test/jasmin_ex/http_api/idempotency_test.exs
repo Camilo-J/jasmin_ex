@@ -107,12 +107,20 @@ defmodule JasminEx.HttpApi.IdempotencyTest do
     assert post(ctx, [String.duplicate("~", 255)]).status == 200
   end
 
+  test "surrounding whitespace is not part of the key", ctx do
+    first = post(ctx, ["order-1"])
+    assert first.status == 200
+    assert post(ctx, [" order-1\t"]).resp_body == first.resp_body
+    assert queued(ctx) == 1
+  end
+
   test "rejects invalid headers and queues nothing", ctx do
     invalid = [
       [""],
       [String.duplicate("a", 256)],
       ["has space"],
-      ["tab\t"],
+      ["tab\tinside"],
+      [" \t "],
       [<<0x7F>>],
       ["é"],
       ["one", "two"],

@@ -104,7 +104,7 @@ defmodule JasminEx.MtSubmitPipeline.Idempotency.Redix do
       {:ok, ["new"]} ->
         {:ok, :new}
 
-      {:ok, ["replay", message_id]} ->
+      {:ok, ["replay", message_id]} when is_binary(message_id) ->
         {:ok, :replay, message_id}
 
       {:ok, ["resume", message_id, connector_id, concat, reference]} ->

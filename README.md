@@ -216,10 +216,10 @@ A key is one header of 1 to 255 visible ASCII bytes (`0x21` to `0x7E`). Keys are
 
 Retry guidance:
 
-- After a `503`, a lost response or a timeout, retry with the same key and body. A failure that certainly queued nothing releases the key. An interrupted submission (gateway stop, unconfirmed publish, partially published multipart) is resumed within one hour with the same message id.
+- After a `503`, a lost response or a timeout, retry with the same key and body. Validation, routing and single-message broker rejections release the key, so the retry starts fresh. An interrupted submission (gateway stop, unconfirmed publish, partially published multipart) is resumed within one hour with the same message id.
 - Do not retry a `409 error:idempotency_unresolved` automatically: check what was delivered, then decide whether to send again with a new key.
 
-Records are kept for `idempotency_ttl_s` seconds from the first request (HTTP API configuration, integer of at least `3600`, default `86400`). This is not exactly-once handset delivery; the limits are listed under [Partial publication](docs/http-long-messages.md#partial-publication).
+Records are kept for `idempotency_ttl_s` seconds from the first request (HTTP API configuration, integer of at least `7200`, default `86400`). This is not exactly-once handset delivery; the limits are listed under [Partial publication](docs/http-long-messages.md#partial-publication).
 
 ## Users and groups
 

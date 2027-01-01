@@ -11,24 +11,35 @@ defmodule JasminEx.Messaging.SettlementJournal do
       :state,
       evidence: %{},
       known_response: nil,
-      dispatched_at_ms: nil
+      dispatched_at_ms: nil,
+      copy: nil
     ]
   end
 
   @doc """
   Builds the pre-send record. `dispatched_at_ms` is the wall-clock time taken
-  just before the record is written, so it never lags the actual submit.
+  just before the record is written, so it never lags the actual submit. `copy`
+  is the `enqueued_at` of the envelope, which tells apart two publishes of the
+  same message.
   """
-  def dispatching(gateway_id, attempt, dispatched_at_ms \\ nil)
+  def dispatching(gateway_id, attempt, dispatched_at_ms \\ nil, copy \\ nil)
       when is_binary(gateway_id) and is_integer(attempt) and attempt > 0 and
              (is_nil(dispatched_at_ms) or (is_integer(dispatched_at_ms) and dispatched_at_ms >= 0)) do
     %Record{
       gateway_id: gateway_id,
       attempt: attempt,
       state: :dispatching,
-      dispatched_at_ms: dispatched_at_ms
+      dispatched_at_ms: dispatched_at_ms,
+      copy: copy
     }
   end
+
+  @doc """
+  Whether the record was written for another publish of the same message. Records
+  without a copy predate this field and are treated as the same one.
+  """
+  def other_copy?(%Record{copy: nil}, _copy), do: false
+  def other_copy?(%Record{copy: recorded}, copy), do: recorded != copy
 
   def record_outcome(%Record{state: :dispatching} = record, {state, evidence})
       when state in [:not_sent, :sent] and is_map(evidence) do

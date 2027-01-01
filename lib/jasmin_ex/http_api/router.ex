@@ -82,10 +82,13 @@ defmodule JasminEx.HttpApi.Router do
   defp idempotency_key_digest(conn) do
     case Plug.Conn.get_req_header(conn, "idempotency-key") do
       [] -> {:ok, nil}
-      [key] -> digest(key)
+      [key] -> key |> trim_optional_whitespace() |> digest()
       _repeated -> {:error, :invalid_idempotency_key}
     end
   end
+
+  # RFC 9110 excludes surrounding spaces and tabs from the field value.
+  defp trim_optional_whitespace(key), do: Regex.replace(~r/\A[ \t]+|[ \t]+\z/, key, "")
 
   defp digest(key) when byte_size(key) in 1..255 do
     if visible_ascii?(key),

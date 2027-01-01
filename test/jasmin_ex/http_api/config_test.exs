@@ -39,11 +39,11 @@ defmodule JasminEx.HttpApi.ConfigTest do
 
   test "idempotency retention defaults to a day and needs at least one hour" do
     assert Config.new().idempotency_ttl_s == 86_400
-    assert Config.new(idempotency_ttl_s: 3_600).idempotency_ttl_s == 3_600
+    assert Config.new(idempotency_ttl_s: 7_200).idempotency_ttl_s == 7_200
 
-    for value <- [3_599, 0, "3600", 3_600.0, nil] do
+    for value <- [7_199, 0, "7200", 7_200.0, nil] do
       assert_raise ArgumentError,
-                   "HTTP API idempotency_ttl_s must be an integer of at least 3600",
+                   "HTTP API idempotency_ttl_s must be an integer of at least 7200",
                    fn -> Config.new(idempotency_ttl_s: value) end
     end
   end

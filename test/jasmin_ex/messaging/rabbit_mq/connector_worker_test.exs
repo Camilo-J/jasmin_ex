@@ -1681,6 +1681,109 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       stop(worker, agent)
     end
 
+    test "a second copy of a message is dropped whatever happened to the first", %{
+      config: config
+    } do
+      evidence = %{stage: :pre_write, reason: :disconnected}
+      late = %{evidence | stage: :post_write, reason: :response_timeout}
+
+      outcomes = [
+        dispatching: & &1,
+        not_sent: &elem(SettlementJournal.record_outcome(&1, {:not_sent, evidence}), 1),
+        unresolved: &elem(SettlementJournal.record_outcome(&1, {:sent, late}), 1),
+        known:
+          &elem(
+            SettlementJournal.record_known_response(&1, %{
+              gateway_id: "gw-copy",
+              connector_id: "alpha",
+              attempt: 1,
+              smsc_id: "smsc-ok",
+              status: :ESME_ROK,
+              observed_at_ms: 1
+            }),
+            1
+          )
+      ]
+
+      payloads = [
+        single: &valid_payload/1,
+        segment: &segment_payload/1
+      ]
+
+      for {_state, outcome} <- outcomes,
+          {_kind, payload_fun} <- payloads,
+          expires_at <- [@future, @past],
+          dlr_enabled <- [true, false] do
+        {store, _} = journal_store()
+        first = SettlementJournal.dispatching("gw-copy", 1, 1, "2026-08-01T15:00:00Z")
+        assert :ok = StateStoreJournal.write(store, outcome.(first), 60_000)
+        {:ok, before} = StateStoreJournal.read(store, "gw-copy", 1)
+
+        {worker, agent} =
+          start_bound(config, "alpha", fn agent ->
+            [
+              store: store,
+              submit: fn _ -> flunk("a copy must never be submitted") end,
+              republish: republish_ok(agent),
+              dlr_enabled: dlr_enabled,
+              dlr_publisher: dlr_publisher(agent, :ok)
+            ]
+          end)
+
+        {_envelope, payload} =
+          payload_fun.(%{
+            gateway_id: "gw-copy",
+            enqueued_at: "2026-08-01T15:10:00Z",
+            expires_at: expires_at
+          })
+
+        assert :ok = Fake.deliver(agent, payload)
+        assert ConnectorWorker.inflight(worker) == nil
+        events = Fake.events(agent)
+        assert {:ack, 1, 1} in events
+        refute Enum.any?(events, &match?({:republish, _}, &1))
+        refute Enum.any?(events, &match?({:dlr_publish, _, _}, &1))
+        assert StateStoreJournal.read(store, "gw-copy", 1) == {:ok, before}
+        stop(worker, agent)
+      end
+    end
+
+    test "a submit records which copy it belongs to and its own redelivery is not a copy", %{
+      config: config
+    } do
+      {store, _} = journal_store()
+
+      {worker, agent} =
+        start_bound(config, "alpha", store: store, submit: fn _ -> {:ok, "smsc-ok"} end)
+
+      {envelope, payload} = segment_payload(%{gateway_id: "gw-own"})
+      assert :ok = Fake.deliver(agent, payload)
+      assert ConnectorWorker.inflight(worker) == nil
+      assert {:ok, record} = StateStoreJournal.read(store, "gw-own", 1)
+      assert record.copy == envelope.enqueued_at
+      refute SettlementJournal.other_copy?(record, envelope.enqueued_at)
+      stop(worker, agent)
+    end
+
+    test "a failed ack of an already journaled delivery survives the next bind", %{
+      config: config
+    } do
+      {store, _} = journal_store()
+      first = SettlementJournal.dispatching("gw-bind", 1, 1, "2026-08-01T14:00:00Z")
+      assert :ok = StateStoreJournal.write(store, first, 60_000)
+
+      {worker, agent} =
+        start_bound(config, "alpha", [store: store, submit: fn _ -> {:ok, "x"} end], :ack)
+
+      {_envelope, payload} = valid_payload(%{gateway_id: "gw-bind"})
+      assert :ok = Fake.deliver(agent, payload)
+      assert {:classified, :ack, _meta} = ConnectorWorker.inflight(worker)
+      send(worker, {:smpp_bound, "alpha", :rebind})
+      assert {:classified, :ack, _meta} = ConnectorWorker.inflight(worker)
+      assert Process.alive?(worker)
+      stop(worker, agent)
+    end
+
     test "redelivery of a known response finishes without resubmit", %{config: config} do
       for {status, decision} <- [
             {:ESME_ROK, {:ack, 1, 1}},

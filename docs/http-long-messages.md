@@ -38,7 +38,7 @@ under the parent message gateway id.
 
 Every child envelope is validated before the first publish, so an invalid plan queues nothing. Publishing is sequential and stops at the first failure: `{:error, :non_ok}` is a definitive broker rejection, and any other result, exception, or exit is `:uncertain`. Segments queued before the failure are not withdrawn and may still reach the handset. Without an `Idempotency-Key` there is no record of which segments were queued if the gateway stops in the middle of a request, and a retry creates a new message.
 
-With an `Idempotency-Key` (see the README HTTP section) the gateway stores the message id, connector, concatenation mode and reference before the first publish. A retry with the same key and body, within one hour of the first request, publishes the same message: same message id, segment ids, connector and reference, even if routes or settings changed. Segments that already have a settlement journal record are skipped, existing DLR state is not reset and no second callback is produced. A retry that arrives while the first request still holds its 30-second lease answers `409 error:idempotency_in_progress`; after the one-hour window it answers `409 error:idempotency_unresolved` and publishes nothing.
+With an `Idempotency-Key` (see the README HTTP section) the gateway stores the message id, connector, concatenation mode and reference before the first publish. A retry with the same key and body, within one hour of the first request, publishes the same message: same message id, segment ids, connector and reference, even if routes or settings changed. Segments that already have a settlement journal record are skipped, and a connector worker that receives a second copy of a segment drops it without reporting any outcome. Existing DLR state is not reset and no second callback is produced. A retry that arrives while the first request still holds its 30-second lease answers `409 error:idempotency_in_progress`; after the one-hour window it answers `409 error:idempotency_unresolved` and publishes nothing.
 
 Connector workers keep their own protection in the StateStore settlement journal: known SMSC responses are persisted before the broker ACK, so a redelivery never submits the same segment twice, and unknown outcomes are quarantined instead of resent. Journal records are kept for at least two hours, whatever the DLR windows and message expiry are.
 
@@ -47,6 +47,7 @@ The limits of this protection:
 - It is not exactly-once delivery to the handset.
 - An SMSC response that times out after the write stays unresolved and is never resent.
 - A resumed copy that waits in a queue for more than two hours after its first copy was sent could be sent again.
+- It assumes one connector worker per connector queue. Two gateways consuming the same connector queue could submit both copies at the same time.
 - The resumed publish reuses the stored concatenation reference. If `concat_reference_ttl_s` is shorter than the one-hour resume window, that reference may meanwhile be leased to another message for the same destination.
 
 ## API
