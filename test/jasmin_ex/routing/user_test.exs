@@ -93,6 +93,11 @@ defmodule JasminEx.Routing.UserTest do
     assert {:error, :invalid_group} = Routable.new([group: group] ++ attrs)
   end
 
+  test "a gid passed instead of a group is rejected, not ignored" do
+    assert {:error, :unknown_group} =
+             User.new(uid: "u1", username: "alice", secret: "s3cret", gid: "ops")
+  end
+
   test "a grouped user still fails closed without its group" do
     assert {:ok, group} = Group.new(gid: "ops")
     assert {:ok, user} = User.new(uid: "u1", username: "alice", secret: "s3cret", group: group)

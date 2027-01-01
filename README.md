@@ -206,6 +206,10 @@ several users together: disabling a group blocks its users, and deleting it
 deletes them. Passing `group: nil` explicitly is rejected with
 `:unknown_group`, so a failed lookup never creates an ungrouped user.
 
+`put_user` replaces the whole user. Pass `group` again when updating a grouped
+user, for example to change its secret; omitting it removes the user from the
+group, including from a disabled one.
+
 ## Billing
 
 The gateway does not charge for messages: there are no balances, rates, or
@@ -216,6 +220,8 @@ The previous billing implementation is preserved in git under the tag
 Use it as a reference rather than restoring it as is: it rewrote the full
 routing snapshot for every message and never pruned settled records.
 
-To add billing again, provide the optional `:bill` stage of
-`JasminEx.MtSubmitPipeline`. It runs after routing and before the message is
-prepared and queued, and returning `{:error, reason}` stops the submission.
+`JasminEx.MtSubmitPipeline` keeps an optional `:bill` stage that runs after
+routing and before the message is prepared and queued; returning
+`{:error, reason}` stops the submission. It is not wired today. To add billing
+again, return the stage from `MtSubmitPipeline.Production.stages/1` and map its
+`{:bill, reason}` errors to HTTP statuses in `JasminEx.HttpApi.Response`.

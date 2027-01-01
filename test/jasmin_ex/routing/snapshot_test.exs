@@ -167,6 +167,19 @@ defmodule JasminEx.Routing.SnapshotTest do
     assert Snapshot.restore(config) == {:ok, state}
   end
 
+  test "only version 7 accepts a user without a group", %{tmp_dir: tmp_dir} do
+    flags = %{"gid" => :null, "set_dlr_level" => true, "http_set_dlr_method" => true}
+    ungrouped = Map.put(legacy(3), "users", [Map.merge(hd(legacy(3)["users"]), flags)])
+
+    for version <- 1..6 do
+      config = write_json(tmp_dir, "null-gid-v#{version}", %{ungrouped | "version" => version})
+      assert {:error, {:restore_failed, :invalid_state}} = Snapshot.restore(config)
+    end
+
+    config = write_json(tmp_dir, "null-gid-v7", %{ungrouped | "version" => 7})
+    assert {:ok, %State{users: %{"u1" => %User{gid: nil}}}} = Snapshot.restore(config)
+  end
+
   test "users without a group round-trip and survive group deletion", %{tmp_dir: tmp_dir} do
     config = tmp_config(tmp_dir, "ungrouped")
     router = start_supervised!({Routing.Router, [config: config]}, id: :ungrouped)

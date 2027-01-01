@@ -137,8 +137,17 @@ defmodule JasminEx.Routing.Snapshot do
 
   defp load(_map), do: {:error, :invalid_state}
 
-  defp user_loader(version) when version in [1, 2, 3], do: &load_user/2
-  defp user_loader(_version), do: &load_user_with_dlr/2
+  defp user_loader(7), do: &load_user_with_dlr/2
+  defp user_loader(version) when version in [4, 5, 6], do: grouped(&load_user_with_dlr/2)
+  defp user_loader(_version), do: grouped(&load_user/2)
+
+  # Every user belonged to a group before version 7, so a null gid is damage.
+  defp grouped(loader) do
+    fn
+      _state, %{"gid" => :null} -> {:error, :invalid_state}
+      state, attrs -> loader.(state, attrs)
+    end
+  end
 
   defp reduce_state(state, items, fun) do
     Enum.reduce_while(items, {:ok, state}, fn item, {:ok, acc} ->
