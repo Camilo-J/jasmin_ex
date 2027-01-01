@@ -50,9 +50,9 @@ defmodule JasminEx.HttpApi.Router do
     with {:ok, conn, user, params} <- read_authenticated_form(conn, @send_keys),
          {:ok, dlr} <- DlrRequest.normalize(params),
          :ok <- DlrRequest.authorize(dlr, user),
+         {:ok, digest} <- idempotency_key_digest(conn),
          :ok <- require_dlr_available(opts, dlr),
          :ok <- require_publisher(opts.queue),
-         {:ok, digest} <- idempotency_key_digest(conn),
          {:ok, input} <- pipeline_input(user, params) do
       pipeline_opts =
         opts
@@ -78,7 +78,6 @@ defmodule JasminEx.HttpApi.Router do
     end
   end
 
-  # Only the digest of the client key leaves this function.
   defp idempotency_key_digest(conn) do
     case Plug.Conn.get_req_header(conn, "idempotency-key") do
       [] -> {:ok, nil}
@@ -87,7 +86,6 @@ defmodule JasminEx.HttpApi.Router do
     end
   end
 
-  # RFC 9110 excludes surrounding spaces and tabs from the field value.
   defp trim_optional_whitespace(key), do: Regex.replace(~r/\A[ \t]+|[ \t]+\z/, key, "")
 
   defp digest(key) when byte_size(key) in 1..255 do

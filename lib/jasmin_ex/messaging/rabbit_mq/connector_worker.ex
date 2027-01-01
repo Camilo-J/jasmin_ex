@@ -193,9 +193,6 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
     end
   end
 
-  # A record written for another copy of the message means that copy is, or was,
-  # handled on its own. This one is dropped: settling it would report a second,
-  # possibly wrong, outcome.
   defp settle_known(state, envelope, meta, record) do
     if SettlementJournal.other_copy?(record, envelope.enqueued_at) do
       Telemetry.emit([:duplicate], %{}, %{

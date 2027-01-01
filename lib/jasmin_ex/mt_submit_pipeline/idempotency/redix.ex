@@ -100,29 +100,23 @@ defmodule JasminEx.MtSubmitPipeline.Idempotency.Redix do
       attrs.window_ms
     ]
 
-    case eval(context, @claim_lua, id, args) do
-      {:ok, ["new"]} ->
-        {:ok, :new}
-
-      {:ok, ["replay", message_id]} when is_binary(message_id) ->
-        {:ok, :replay, message_id}
-
-      {:ok, ["resume", message_id, connector_id, concat, reference]} ->
-        {:ok, :resume, message_id, decode_checkpoint(connector_id, concat, reference)}
-
-      {:ok, ["reused"]} ->
-        {:error, :reused}
-
-      {:ok, ["in_progress"]} ->
-        {:error, :in_progress}
-
-      {:ok, ["unresolved"]} ->
-        {:error, :unresolved}
-
-      _other ->
-        {:error, :unavailable}
-    end
+    context |> eval(@claim_lua, id, args) |> decode_claim_reply()
   end
+
+  defp decode_claim_reply({:ok, ["new"]}), do: {:ok, :new}
+
+  defp decode_claim_reply({:ok, ["replay", message_id]})
+       when is_binary(message_id) and message_id != "",
+       do: {:ok, :replay, message_id}
+
+  defp decode_claim_reply({:ok, ["resume", message_id, connector_id, concat, reference]})
+       when is_binary(message_id) and message_id != "",
+       do: {:ok, :resume, message_id, decode_checkpoint(connector_id, concat, reference)}
+
+  defp decode_claim_reply({:ok, ["reused"]}), do: {:error, :reused}
+  defp decode_claim_reply({:ok, ["in_progress"]}), do: {:error, :in_progress}
+  defp decode_claim_reply({:ok, ["unresolved"]}), do: {:error, :unresolved}
+  defp decode_claim_reply(_other), do: {:error, :unavailable}
 
   @impl true
   def checkpoint(context, id, owner, checkpoint, now_ms, lease_ms) do

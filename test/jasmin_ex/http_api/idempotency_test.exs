@@ -135,6 +135,16 @@ defmodule JasminEx.HttpApi.IdempotencyTest do
     assert queued(ctx) == 0
   end
 
+  test "invalid header is rejected with 400 even when publisher or DLR is unavailable", ctx do
+    no_queue = %{ctx | opts: Map.put(ctx.opts, :queue, nil)}
+    conn = post(no_queue, ["has space"])
+    assert {conn.status, conn.resp_body} == {400, "error:invalid_idempotency_key\n"}
+
+    no_dlr = %{ctx | opts: Map.delete(ctx.opts, :dlr_config)}
+    conn = post(no_dlr, ["has space"], %{"dlr-url" => "http://example.com/dlr"})
+    assert {conn.status, conn.resp_body} == {400, "error:invalid_idempotency_key\n"}
+  end
+
   test "a missing store is 503 only when a key is sent", ctx do
     ctx = %{ctx | opts: Map.delete(ctx.opts, :idempotency)}
     conn = post(ctx, ["order-1"])

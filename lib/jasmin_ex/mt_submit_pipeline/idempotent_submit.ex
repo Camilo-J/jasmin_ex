@@ -104,7 +104,6 @@ defmodule JasminEx.MtSubmitPipeline.IdempotentSubmit do
   defp dispatch_error({:ambiguous, reason}), do: {:error, {:ambiguous, reason}}
   defp dispatch_error(error), do: error
 
-  # A segment with a journal record has reached a connector worker.
   defp already_sent(_envelopes, %{checkpoint: nil}, _opts), do: {:ok, MapSet.new()}
 
   defp already_sent(envelopes, _claim, opts) do
@@ -143,11 +142,6 @@ defmodule JasminEx.MtSubmitPipeline.IdempotentSubmit do
   defp concat(%{checkpoint: nil}, opts), do: Map.get(opts, :concat, :udh)
   defp concat(%{checkpoint: checkpoint}, _opts), do: checkpoint.concat
 
-  defp register(message, %{checkpoint: nil}, _sent, opts),
-    do: Production.register_dlr(message, opts)
-
-  # Registration precedes publishing, so anything already sent was registered.
-  # Writing it again would reset open state or reopen a closed message.
   defp register(message, _claim, sent, opts) do
     case {Map.get(opts, :dlr_request), MapSet.size(sent)} do
       {%DlrRequest{register_callback: true}, 0} -> register_if_unknown(message, opts)
@@ -156,10 +150,16 @@ defmodule JasminEx.MtSubmitPipeline.IdempotentSubmit do
   end
 
   defp register_if_unknown(message, opts) do
-    case dlr_state(message.message_id, opts) do
-      :missing -> Production.register_dlr(message, opts)
-      :found -> :ok
-      :error -> {:error, :idempotency_unavailable}
+    case Map.get(opts, :dlr_store) do
+      nil ->
+        {:error, :dlr_unavailable}
+
+      _store ->
+        case dlr_state(message.message_id, opts) do
+          :missing -> Production.register_dlr(message, opts)
+          :found -> :ok
+          :error -> {:error, :idempotency_unavailable}
+        end
     end
   end
 
@@ -218,14 +218,11 @@ defmodule JasminEx.MtSubmitPipeline.IdempotentSubmit do
     end
   end
 
-  # The message is queued, so the request succeeded even if this write fails.
   defp accept(message_id, claim, opts) do
     _ = Idempotency.accept(opts.idempotency, claim)
     {:ok, message_id}
   end
 
-  # For a failure that queued nothing in this request. Once the lease is lost,
-  # the reference and the DLR registration belong to the request that took over.
   defp discard(message, claim, opts) do
     result = abandon(claim, opts)
     if result == :released, do: Production.release_reference(message, opts)

@@ -147,4 +147,21 @@ defmodule JasminEx.MtSubmitPipeline.IdempotencyTest do
     assert_received {:eval, interrupt_script}
     assert claim_script != interrupt_script
   end
+
+  test "the Valkey adapter rejects corrupt replay or resume records missing message_id" do
+    for reply <- [
+          ["replay", nil],
+          ["replay", ""],
+          ["resume", nil, "", "", ""],
+          ["resume", "", "", "", ""]
+        ] do
+      command = fn _connection, _args, _timeout -> {:ok, reply} end
+
+      store =
+        {RedixStore,
+         %{command: command, connection: :none, command_timeout_ms: 1, key_namespace: {"t", "v1"}}}
+
+      assert {:error, :unavailable} = claim(store)
+    end
+  end
 end

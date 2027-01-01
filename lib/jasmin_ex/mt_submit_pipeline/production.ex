@@ -91,8 +91,6 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   end
 
   @doc false
-  # Rebuilds an interrupted message with the decisions stored at its checkpoint:
-  # nothing is routed or allocated again.
   def resume_prepare(%{encoded_short_message: encoded} = message, message_id, _checkpoint)
       when byte_size(encoded) <= @max_encoded_octets,
       do: {:ok, Map.put(message, :message_id, message_id)}

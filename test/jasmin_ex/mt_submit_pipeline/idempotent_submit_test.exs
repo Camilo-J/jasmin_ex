@@ -74,7 +74,6 @@ defmodule JasminEx.MtSubmitPipeline.IdempotentSubmitTest do
     def start, do: {__MODULE__, :ets.new(:idempotent_submit_store, [:public])}
   end
 
-  # Delegates to the memory adapter unless a fault is scripted for the operation.
   defmodule FaultyIdempotency do
     def claim(ctx, id, attrs), do: run(ctx, :claim, [id, attrs])
 
@@ -88,8 +87,8 @@ defmodule JasminEx.MtSubmitPipeline.IdempotentSubmitTest do
     defp run({inner, faults}, operation, args) do
       case Agent.get_and_update(faults, &Map.pop(&1, operation)) do
         nil -> apply(Memory, operation, [inner | args])
-        # The write is applied but its answer is lost.
         :ambiguous -> apply(Memory, operation, [inner | args]) && {:error, :unavailable}
+        {:after, fun} -> tap(apply(Memory, operation, [inner | args]), fn _ -> fun.() end)
         reply -> reply
       end
     end
@@ -421,7 +420,6 @@ defmodule JasminEx.MtSubmitPipeline.IdempotentSubmitTest do
       dlr = ctx.dlr.(1)
       test = self()
 
-      # While the first publish is stuck, its lease expires and a retry queues the message.
       slow = fn ->
         advance(ctx, 30_000)
         send(test, {:retry, submit(ctx, "hello", dlr)})
@@ -443,6 +441,27 @@ defmodule JasminEx.MtSubmitPipeline.IdempotentSubmitTest do
 
       assert {:ok, "mid-1"} = submit(ctx, "hello", dlr)
       assert {:ok, _} = DlrMap.fetch_request(ctx.store, "mid-1", {__MODULE__, :clock})
+    end
+
+    test "a slow first request stalled after checkpoint does not reopen a closed DLR", ctx do
+      dlr = ctx.dlr.(1)
+      test = self()
+
+      fault(
+        ctx,
+        :checkpoint,
+        {:after,
+         fn ->
+           advance(ctx, 30_000)
+           send(test, {:retry, submit(ctx, "hello", dlr)})
+           assert :ok = LookupPlan.process_event(submit_event("mid-1", 1, 1), ctx.lookup)
+         end}
+      )
+
+      assert {:ok, "mid-1"} = submit(ctx, "hello", dlr)
+      assert_received {:retry, {:ok, "mid-1"}}
+      assert DlrMap.fetch_request(ctx.store, "mid-1", {__MODULE__, :clock}) == :missing
+      assert length(Agent.get(ctx.jobs, & &1)) == 1
     end
   end
 
