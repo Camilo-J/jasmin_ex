@@ -347,7 +347,7 @@ defmodule JasminEx.Messaging.EnvelopeTest do
   end
 
   test "unsupported versions stay unsupported_version" do
-    assert Envelope.decode(~s({"version":4,"connector_id":"alpha"})) ==
+    assert Envelope.decode(~s({"version":5,"connector_id":"alpha"})) ==
              {:error, :unsupported_version}
 
     assert Envelope.decode(~s({"version":99})) == {:error, :unsupported_version}
@@ -627,16 +627,14 @@ defmodule JasminEx.Messaging.EnvelopeTest do
     assert v1.submit_sm.esm_class == 0x40
   end
 
-  test "accepts all-or-nothing segment bind with distinct parent bill_id" do
+  test "accepts all-or-nothing segment bind with distinct parent message_id" do
     attributes = Map.put(valid_attributes(data_coding: 0), :segment, valid_segment())
     assert {:ok, envelope} = Envelope.new(attributes)
     assert envelope.gateway_id == "gateway-1"
-    assert envelope.segment.bill_id == "bill-parent"
-    assert envelope.segment.bill_id != envelope.gateway_id
+    assert envelope.segment.message_id == "message-parent"
+    assert envelope.segment.message_id != envelope.gateway_id
     assert envelope.segment.index == 1
     assert envelope.segment.count == 2
-    assert envelope.segment.fingerprint_version == 1
-    assert envelope.segment.fingerprint_digest_base64 == canonical_digest()
     refute is_struct(envelope.segment)
   end
 
@@ -652,9 +650,8 @@ defmodule JasminEx.Messaging.EnvelopeTest do
     assert explicit.submit_sm == omitted.submit_sm
   end
 
-  test "rejects invalid segment index, count, types, digest, and partial maps" do
+  test "rejects invalid segment index, count, types, and partial maps" do
     valid = valid_segment()
-    digest = canonical_digest()
 
     invalid = [
       %{valid | index: 0},
@@ -667,19 +664,10 @@ defmodule JasminEx.Messaging.EnvelopeTest do
       %{valid | count: 2.0},
       %{valid | count: "2"},
       %{valid | index: 3, count: 2},
-      %{valid | fingerprint_version: 0},
-      %{valid | fingerprint_version: 2},
-      %{valid | fingerprint_version: 1.0},
-      %{valid | fingerprint_version: "1"},
-      %{valid | fingerprint_digest_base64: "aGVsbG8="},
-      %{valid | fingerprint_digest_base64: Base.encode64(:binary.copy(<<1>>, 31))},
-      %{valid | fingerprint_digest_base64: String.trim_trailing(digest, "=")},
-      %{valid | fingerprint_digest_base64: digest <> "\n"},
-      %{valid | fingerprint_digest_base64: :null},
-      %{valid | bill_id: ""},
-      %{valid | bill_id: :null},
+      %{valid | message_id: ""},
+      %{valid | message_id: :null},
       Map.delete(valid, :index),
-      Map.delete(valid, :bill_id),
+      Map.delete(valid, :message_id),
       Map.put(valid, :extra, true),
       :null,
       1,
@@ -693,24 +681,24 @@ defmodule JasminEx.Messaging.EnvelopeTest do
     end
   end
 
-  test "rejects segment mode when parent bill_id equals child gateway_id" do
-    segment = %{valid_segment() | bill_id: "gateway-1"}
+  test "rejects segment mode when parent message_id equals child gateway_id" do
+    segment = %{valid_segment() | message_id: "gateway-1"}
     attributes = Map.put(valid_attributes(data_coding: 0), :segment, segment)
     assert Envelope.new(attributes) == {:error, :invalid_envelope}
   end
 
-  test "round-trips present segment metadata as version 3" do
+  test "round-trips present segment metadata as version 4" do
     attributes = Map.put(valid_attributes(data_coding: 0), :segment, valid_segment())
     assert {:ok, envelope} = Envelope.new(attributes)
     assert {:ok, encoded} = Envelope.encode(envelope)
     wire = :json.decode(encoded)
-    assert wire["version"] === 3
+    assert wire["version"] === 4
     assert wire["segment"] == valid_segment_wire()
     refute Map.has_key?(wire["submit_sm"], "short_message")
     assert wire["submit_sm"]["short_message_base64"] == Base.encode64("hello")
     assert {:ok, decoded} = Envelope.decode(encoded)
     assert decoded == envelope
-    assert decoded.segment.bill_id != decoded.gateway_id
+    assert decoded.segment.message_id != decoded.gateway_id
   end
 
   test "legacy envelopes without segment encode as exact version 2 bytes" do
@@ -737,13 +725,13 @@ defmodule JasminEx.Messaging.EnvelopeTest do
     refute Map.has_key?(:json.decode(encoded), "segment")
   end
 
-  test "v3 without segment, null segment, or partial segment is invalid" do
+  test "v4 without segment, null segment, or partial segment is invalid" do
     payloads = [
-      ~s({"version":3,"connector_id":"alpha"}),
-      v3_fixture(%{}, %{"segment" => :null}),
-      v3_fixture(%{}, %{"segment" => Map.delete(valid_segment_wire(), "index")}),
-      v3_fixture(%{}, %{"segment" => %{}}),
-      drop_wire_key(v3_fixture(), "segment")
+      ~s({"version":4,"connector_id":"alpha"}),
+      v4_fixture(%{}, %{"segment" => :null}),
+      v4_fixture(%{}, %{"segment" => Map.delete(valid_segment_wire(), "index")}),
+      v4_fixture(%{}, %{"segment" => %{}}),
+      drop_wire_key(v4_fixture(), "segment")
     ]
 
     for payload <- payloads do
@@ -767,23 +755,23 @@ defmodule JasminEx.Messaging.EnvelopeTest do
     end
   end
 
-  test "v3 decode uses v2 binary submit_sm semantics" do
-    assert Envelope.decode(v3_fixture(%{"short_message" => "hello"})) ==
+  test "v4 decode uses v2 binary submit_sm semantics" do
+    assert Envelope.decode(v4_fixture(%{"short_message" => "hello"})) ==
              {:error, :invalid_envelope}
 
-    assert Envelope.decode(v3_fixture(%{"short_message_base64" => "aGVsbG8"})) ==
+    assert Envelope.decode(v4_fixture(%{"short_message_base64" => "aGVsbG8"})) ==
              {:error, :invalid_envelope}
   end
 
-  test "unknown v3 wire keys do not create atoms" do
-    extra = "untrusted_v3_#{System.unique_integer([:positive])}"
+  test "unknown v4 wire keys do not create atoms" do
+    extra = "untrusted_v4_#{System.unique_integer([:positive])}"
     nested = "untrusted_seg_#{System.unique_integer([:positive])}"
 
     extra_top =
-      v3_fixture(%{}, %{extra => "ignored"})
+      v4_fixture(%{}, %{extra => "ignored"})
 
     extra_nested =
-      v3_fixture(%{}, %{"segment" => Map.put(valid_segment_wire(), nested, "value")})
+      v4_fixture(%{}, %{"segment" => Map.put(valid_segment_wire(), nested, "value")})
 
     assert_raise ArgumentError, fn -> String.to_existing_atom(extra) end
     assert_raise ArgumentError, fn -> String.to_existing_atom(nested) end
@@ -795,25 +783,29 @@ defmodule JasminEx.Messaging.EnvelopeTest do
     assert_raise ArgumentError, fn -> String.to_existing_atom(nested) end
   end
 
-  test "old accepted version list rejects v3 instead of dropping billing bind" do
+  test "old accepted version list rejects v4 instead of dropping the parent message" do
     attributes = Map.put(valid_attributes(data_coding: 0), :segment, valid_segment())
     assert {:ok, envelope} = Envelope.new(attributes)
     assert {:ok, encoded} = Envelope.encode(envelope)
     wire = :json.decode(encoded)
-    assert wire["version"] === 3
-    assert wire["segment"]["bill_id"] == "bill-parent"
+    assert wire["version"] === 4
+    assert wire["segment"]["message_id"] == "message-parent"
     refute wire["version"] in old_accepted_versions()
     assert old_decode(encoded) == {:error, :unsupported_version}
+  end
+
+  test "version 3 envelopes with billing data are unsupported" do
+    assert Envelope.decode(v4_fixture(%{}, %{"version" => 3})) == {:error, :unsupported_version}
   end
 
   test "encode of hand-built malformed segment fails closed without raising" do
     assert {:ok, envelope} = Envelope.new(valid_attributes(data_coding: 0))
 
-    for segment <- [%{}, %{bill_id: "bill-parent"}, :null, %{valid_segment() | index: 0}] do
+    for segment <- [%{}, %{message_id: "message-parent"}, :null, %{valid_segment() | index: 0}] do
       assert Envelope.encode(%{envelope | segment: segment}) == {:error, :invalid_envelope}
     end
 
-    colliding = %{envelope | segment: %{valid_segment() | bill_id: envelope.gateway_id}}
+    colliding = %{envelope | segment: %{valid_segment() | message_id: envelope.gateway_id}}
     assert Envelope.encode(colliding) == {:error, :invalid_envelope}
   end
 
@@ -1001,29 +993,23 @@ defmodule JasminEx.Messaging.EnvelopeTest do
 
   defp json(value), do: value |> :json.encode() |> IO.iodata_to_binary()
 
-  defp canonical_digest, do: Base.encode64(:binary.copy(<<1>>, 32))
-
   defp valid_segment do
     %{
-      bill_id: "bill-parent",
+      message_id: "message-parent",
       index: 1,
-      count: 2,
-      fingerprint_version: 1,
-      fingerprint_digest_base64: canonical_digest()
+      count: 2
     }
   end
 
   defp valid_segment_wire do
     %{
-      "bill_id" => "bill-parent",
+      "message_id" => "message-parent",
       "index" => 1,
-      "count" => 2,
-      "fingerprint_version" => 1,
-      "fingerprint_digest_base64" => canonical_digest()
+      "count" => 2
     }
   end
 
-  defp v3_fixture(submit_overrides \\ %{}, envelope_overrides \\ %{}) do
+  defp v4_fixture(submit_overrides \\ %{}, envelope_overrides \\ %{}) do
     submit =
       %{
         "source_addr" => "+12025550100",
@@ -1033,7 +1019,7 @@ defmodule JasminEx.Messaging.EnvelopeTest do
       |> Map.merge(submit_overrides)
 
     %{
-      "version" => 3,
+      "version" => 4,
       "gateway_id" => "gateway-1",
       "connector_id" => "connector-a",
       "attempt" => 1,

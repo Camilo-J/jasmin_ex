@@ -10,29 +10,19 @@ defmodule JasminEx.Routing.User do
   @enforce_keys [:uid, :gid, :username, :credential, :enabled]
   defstruct @enforce_keys ++
               [
-                balance_minor: nil,
-                submit_quota: nil,
-                smpp_credential: nil,
-                max_bindings: 0,
                 set_dlr_level: true,
                 http_set_dlr_method: true
               ]
 
   @type t :: %__MODULE__{
           uid: String.t(),
-          gid: String.t(),
+          gid: String.t() | nil,
           username: String.t(),
           credential: Credential.t(),
           enabled: boolean(),
-          balance_minor: non_neg_integer() | nil,
-          submit_quota: non_neg_integer() | nil,
-          smpp_credential: Credential.t() | nil,
-          max_bindings: non_neg_integer(),
           set_dlr_level: boolean(),
           http_set_dlr_method: boolean()
         }
-
-  @max_int64 9_223_372_036_854_775_807
 
   @spec new(keyword()) ::
           {:ok, t()}
@@ -42,17 +32,13 @@ defmodule JasminEx.Routing.User do
              | :invalid_username
              | :invalid_secret
              | :invalid_enabled
-             | :invalid_amount
-             | :amount_overflow
              | :invalid_dlr_permission}
   def new(attrs) when is_list(attrs) do
-    with {:ok, group} <- require_group(Keyword.get(attrs, :group)),
+    with {:ok, gid} <- optional_gid(attrs),
          {:ok, uid} <- validate_uid(Keyword.get(attrs, :uid)),
          {:ok, username} <- validate_username(Keyword.get(attrs, :username)),
          {:ok, enabled} <- validate_enabled(Keyword.get(attrs, :enabled, true)),
          {:ok, credential} <- Credential.hash(Keyword.get(attrs, :secret)),
-         {:ok, balance_minor} <- validate_optional_amount(Keyword.get(attrs, :balance_minor)),
-         {:ok, submit_quota} <- validate_optional_amount(Keyword.get(attrs, :submit_quota)),
          {:ok, set_dlr_level} <-
            validate_dlr_permission(Keyword.get(attrs, :set_dlr_level, true)),
          {:ok, http_set_dlr_method} <-
@@ -60,12 +46,10 @@ defmodule JasminEx.Routing.User do
       {:ok,
        %__MODULE__{
          uid: uid,
-         gid: group.gid,
+         gid: gid,
          username: username,
          credential: credential,
          enabled: enabled,
-         balance_minor: balance_minor,
-         submit_quota: submit_quota,
          set_dlr_level: set_dlr_level,
          http_set_dlr_method: http_set_dlr_method
        }}
@@ -73,21 +57,6 @@ defmodule JasminEx.Routing.User do
   end
 
   def new(_attrs), do: {:error, :unknown_group}
-
-  @spec set_smpp_secret(t(), term()) :: {:ok, t()} | {:error, :invalid_secret}
-  def set_smpp_secret(%__MODULE__{} = user, secret) do
-    with {:ok, credential} <- Credential.hash(secret) do
-      {:ok, %{user | smpp_credential: credential}}
-    end
-  end
-
-  @spec set_max_bindings(t(), term()) :: {:ok, t()} | {:error, :invalid_max_bindings}
-  def set_max_bindings(%__MODULE__{} = user, limit)
-      when is_integer(limit) and limit >= 0 and limit <= @max_int64 do
-    {:ok, %{user | max_bindings: limit}}
-  end
-
-  def set_max_bindings(%__MODULE__{}, _limit), do: {:error, :invalid_max_bindings}
 
   @spec set_dlr_level(t(), term()) :: {:ok, t()} | {:error, :invalid_dlr_permission}
   def set_dlr_level(%__MODULE__{} = user, value) when is_boolean(value) do
@@ -103,8 +72,15 @@ defmodule JasminEx.Routing.User do
 
   def set_http_set_dlr_method(%__MODULE__{}, _value), do: {:error, :invalid_dlr_permission}
 
-  defp require_group(%Group{} = group), do: {:ok, group}
-  defp require_group(_group), do: {:error, :unknown_group}
+  # Only an omitted group means "no group". An explicit nil is usually a failed
+  # lookup, and a :gid key is a mistake for :group, so both fail closed.
+  defp optional_gid(attrs) do
+    case {Keyword.fetch(attrs, :group), Keyword.has_key?(attrs, :gid)} do
+      {{:ok, %Group{gid: gid}}, false} -> {:ok, gid}
+      {:error, false} -> {:ok, nil}
+      _invalid -> {:error, :unknown_group}
+    end
+  end
 
   defp validate_uid(uid) when is_binary(uid) do
     if Regex.match?(@uid_pattern, uid), do: {:ok, uid}, else: {:error, :invalid_uid}
@@ -125,15 +101,4 @@ defmodule JasminEx.Routing.User do
 
   defp validate_dlr_permission(value) when is_boolean(value), do: {:ok, value}
   defp validate_dlr_permission(_value), do: {:error, :invalid_dlr_permission}
-
-  defp validate_optional_amount(nil), do: {:ok, nil}
-
-  defp validate_optional_amount(amount) when is_integer(amount) and amount < 0,
-    do: {:error, :invalid_amount}
-
-  defp validate_optional_amount(amount) when is_integer(amount) and amount > @max_int64,
-    do: {:error, :amount_overflow}
-
-  defp validate_optional_amount(amount) when is_integer(amount), do: {:ok, amount}
-  defp validate_optional_amount(_amount), do: {:error, :invalid_amount}
 end

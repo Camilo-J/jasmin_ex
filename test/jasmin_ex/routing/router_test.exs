@@ -67,7 +67,7 @@ defmodule JasminEx.Routing.RouterTest do
     assert {:error, :invalid_gid} = Routing.put_group(router, gid: "bad!")
 
     assert {:error, :unknown_group} =
-             Routing.put_user(router, uid: "u1", username: "alice", secret: "s3cret")
+             Routing.put_user(router, uid: "u1", username: "alice", secret: "s3cret", group: nil)
 
     assert {:error, :invalid_order} =
              Routing.put_route(router,
@@ -154,31 +154,6 @@ defmodule JasminEx.Routing.RouterTest do
     assert {:error, :group_disabled} = result = Routing.authenticate(router, "alice", "s3cret")
     refute inspect(result) =~ "s3cret"
     refute inspect(Routing.snapshot(router)) =~ "s3cret"
-  end
-
-  test "set_max_bindings persists, rejects invalid input, and treats 0 as disable", %{
-    tmp_dir: tmp_dir
-  } do
-    router = start_router(tmp_dir)
-    assert {:ok, group} = Routing.put_group(router, gid: "ops")
-
-    assert {:ok, _} =
-             Routing.put_user(router,
-               uid: "u1",
-               username: "alice",
-               secret: "s3cret",
-               group: group
-             )
-
-    assert {:ok, %User{max_bindings: 2}} = Routing.set_max_bindings(router, "u1", 2)
-    before = Routing.snapshot(router)
-    assert {:error, :invalid_max_bindings} = Routing.set_max_bindings(router, "u1", -1)
-    assert Routing.snapshot(router) == before
-    assert {:ok, %User{max_bindings: 0}} = Routing.set_max_bindings(router, "u1", 0)
-    assert {:ok, _} = Routing.set_smpp_secret(router, "u1", "smpp-secret")
-    assert {:ok, _} = Routing.authenticate_smpp(router, "alice", "smpp-secret")
-    assert {:error, :invalid_credentials} = Routing.authenticate_smpp(router, "alice", "s3cret")
-    refute inspect(Routing.snapshot(router)) =~ "smpp-secret"
   end
 
   test "DLR permission setters persist before publish and reject invalid input", %{

@@ -50,7 +50,7 @@ defmodule JasminEx.Routing.SnapshotTest do
 
     File.write!(
       config.snapshot_path,
-      ~s({"version":2,"revision":0,"groups":[],"users":[],"routes":[]})
+      ~s({"version":7,"revision":0,"groups":[],"users":[]})
     )
 
     assert {:error, {:restore_failed, :invalid_state}} = Snapshot.restore(config)
@@ -101,35 +101,142 @@ defmodule JasminEx.Routing.SnapshotTest do
              start_supervised({Routing.Router, [config: corrupt]}, id: :corrupt)
   end
 
-  test "v1/v2 invent no SMPP secret; v3 round-trips hashed secret; bad v3 fails closed", %{
+  test "v7 drops northbound SMPP fields; older snapshots that carry them still restore", %{
     tmp_dir: tmp_dir
   } do
-    assert {:ok, v1} = Snapshot.restore(write_json(tmp_dir, "v1", legacy(1)))
-    assert {v1.users["u1"].smpp_credential, v1.users["u1"].max_bindings} == {nil, 0}
-    assert {:ok, v2} = Snapshot.restore(write_json(tmp_dir, "v2", legacy(2)))
-    assert {v2.users["u1"].smpp_credential, v2.users["u1"].max_bindings} == {nil, 0}
+    config = tmp_config(tmp_dir, "v7")
+    assert :ok = Snapshot.write(persisted_state(), config)
 
-    {:ok, user} = User.set_smpp_secret(persisted_state().users["u1"], "smpp-secret")
-    {:ok, user} = User.set_max_bindings(user, 2)
-    {:ok, state} = State.put_user(%{persisted_state() | users: %{}}, user)
-    config = tmp_config(tmp_dir, "v3")
-    assert :ok = Snapshot.write(state, config)
-    assert %{"version" => 6} = config.snapshot_path |> File.read!() |> :json.decode()
-    refute File.read!(config.snapshot_path) =~ "smpp-secret"
+    assert %{"version" => 7, "users" => [encoded]} =
+             config.snapshot_path |> File.read!() |> :json.decode()
+
+    refute Map.has_key?(encoded, "smpp_credential")
+    refute Map.has_key?(encoded, "max_bindings")
     assert {:ok, restored} = Snapshot.restore(config)
-    assert restored.users["u1"].max_bindings == 2
-    assert Credential.verify(restored.users["u1"].smpp_credential, "smpp-secret")
+    assert Credential.verify(restored.users["u1"].credential, "s3cret")
 
-    bad_user =
-      Map.merge(hd(legacy(2)["users"]), %{"smpp_credential" => "plaintext", "max_bindings" => 2})
+    populated_smpp_user =
+      Map.merge(hd(legacy(3)["users"]), %{
+        "smpp_credential" => %{
+          "algorithm" => "pbkdf2-hmac-sha256-v1",
+          "iterations" => 600_000,
+          "salt" => "BBBBBBBBBBBBBBBBBBBBBB==",
+          "digest" => "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        },
+        "max_bindings" => 2
+      })
 
-    bad = %{legacy(2) | "version" => 3, "users" => [bad_user]}
+    v3_with_smpp = Map.put(legacy(3), "users", [populated_smpp_user])
+    assert {:ok, v3} = Snapshot.restore(write_json(tmp_dir, "v3", v3_with_smpp))
+    assert %User{uid: "u1", username: "alice"} = user = v3.users["u1"]
+    refute Map.has_key?(user, :smpp_credential)
+    refute Map.has_key?(user, :max_bindings)
 
-    assert {:error, {:restore_failed, :invalid_state}} =
-             Snapshot.restore(write_json(tmp_dir, "bad", bad))
+    v6_with_smpp =
+      Map.merge(legacy(3), %{
+        "version" => 6,
+        "users" => [
+          Map.merge(populated_smpp_user, %{
+            "set_dlr_level" => false,
+            "http_set_dlr_method" => true
+          })
+        ],
+        "segment_dispatches" => []
+      })
+
+    v6_config = write_json(tmp_dir, "v6-smpp", v6_with_smpp)
+    assert {:ok, v6} = Snapshot.restore(v6_config)
+
+    assert %User{
+             uid: "u1",
+             username: "alice",
+             set_dlr_level: false,
+             http_set_dlr_method: true
+           } = v6_user = v6.users["u1"]
+
+    refute Map.has_key?(v6_user, :smpp_credential)
+    refute Map.has_key?(v6_user, :max_bindings)
+
+    assert :ok = Snapshot.write(v6, v6_config)
+    rewritten = File.read!(v6_config.snapshot_path)
+    refute rewritten =~ "smpp_credential"
+    refute rewritten =~ "max_bindings"
+    refute rewritten =~ "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
 
     assert {:error, {:restore_failed, :invalid_state}} =
              Snapshot.restore(write_json(tmp_dir, "v6-legacy", Map.put(legacy(2), "version", 6)))
+  end
+
+  test "v6 snapshots with billing data restore identities and routes without it", %{
+    tmp_dir: tmp_dir
+  } do
+    user =
+      Map.merge(hd(legacy(3)["users"]), %{
+        "balance_minor" => 500,
+        "submit_quota" => 3,
+        "set_dlr_level" => false,
+        "http_set_dlr_method" => true
+      })
+
+    route = %{
+      "kind" => "static",
+      "order" => 10,
+      "connector" => %{"type" => "smpp_client", "id" => "smpp-t"},
+      "filters" => [],
+      "rate_minor" => 100,
+      "precharge_percent" => 10
+    }
+
+    v6 =
+      Map.merge(legacy(3), %{
+        "version" => 6,
+        "users" => [user],
+        "routes" => [route],
+        "reservations" => [%{"bill_id" => "bill-1"}],
+        "tombstones" => [%{"bill_id" => "bill-2"}],
+        "segment_dispatches" => []
+      })
+
+    config = write_json(tmp_dir, "v6-billing", v6)
+    assert {:ok, state} = Snapshot.restore(config)
+    assert %User{uid: "u1", set_dlr_level: false} = state.users["u1"]
+    assert %Route{order: 10} = state.routes.routes[10]
+
+    assert :ok = Snapshot.write(state, config)
+    written = config.snapshot_path |> File.read!() |> :json.decode()
+
+    assert Enum.sort(Map.keys(written)) == ["groups", "revision", "routes", "users", "version"]
+    refute File.read!(config.snapshot_path) =~ ~r/balance|quota|rate|precharge|bill/
+    assert Snapshot.restore(config) == {:ok, state}
+  end
+
+  test "only version 7 accepts a user without a group", %{tmp_dir: tmp_dir} do
+    flags = %{"gid" => :null, "set_dlr_level" => true, "http_set_dlr_method" => true}
+    ungrouped = Map.put(legacy(3), "users", [Map.merge(hd(legacy(3)["users"]), flags)])
+
+    for version <- 1..6 do
+      config = write_json(tmp_dir, "null-gid-v#{version}", %{ungrouped | "version" => version})
+      assert {:error, {:restore_failed, :invalid_state}} = Snapshot.restore(config)
+    end
+
+    config = write_json(tmp_dir, "null-gid-v7", %{ungrouped | "version" => 7})
+    assert {:ok, %State{users: %{"u1" => %User{gid: nil}}}} = Snapshot.restore(config)
+  end
+
+  test "users without a group round-trip and survive group deletion", %{tmp_dir: tmp_dir} do
+    config = tmp_config(tmp_dir, "ungrouped")
+    router = start_supervised!({Routing.Router, [config: config]}, id: :ungrouped)
+    {:ok, group} = Routing.put_group(router, gid: "ops")
+    {:ok, _} = Routing.put_user(router, uid: "u1", username: "alice", secret: "a", group: group)
+    {:ok, _} = Routing.put_user(router, uid: "u2", username: "bob", secret: "b")
+
+    assert {:ok, restored} = Snapshot.restore(config)
+    assert restored == Routing.snapshot(router)
+    assert restored.users["u2"].gid == nil
+
+    assert {:ok, "ops"} = Routing.delete_group(router, "ops")
+    assert Map.keys(Routing.snapshot(router).users) == ["u2"]
+    assert {:ok, %User{uid: "u2"}} = Routing.authenticate(router, "bob", "b")
   end
 
   test "v4 writes DLR permission flags; v1-v3 default true; false round-trips", %{
@@ -151,7 +258,7 @@ defmodule JasminEx.Routing.SnapshotTest do
     config = tmp_config(tmp_dir, "v4-dlr")
     assert :ok = Snapshot.write(state, config)
 
-    assert %{"version" => 6, "users" => [encoded]} =
+    assert %{"version" => 7, "users" => [encoded]} =
              config.snapshot_path |> File.read!() |> :json.decode()
 
     assert encoded["set_dlr_level"] == false
@@ -164,7 +271,7 @@ defmodule JasminEx.Routing.SnapshotTest do
              Snapshot.restore(write_json(tmp_dir, "v6", Map.put(legacy(2), "version", 6)))
 
     assert {:error, {:restore_failed, :unsupported_version}} =
-             Snapshot.restore(write_json(tmp_dir, "v7", Map.put(legacy(2), "version", 7)))
+             Snapshot.restore(write_json(tmp_dir, "v8", Map.put(legacy(2), "version", 8)))
   end
 
   test "missing restore stays empty when leftover /tmp/jr-missing snapshot exists", %{

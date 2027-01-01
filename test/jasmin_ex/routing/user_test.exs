@@ -3,7 +3,9 @@ defmodule JasminEx.Routing.UserTest do
 
   alias JasminEx.Routing
   alias JasminEx.Routing.Credential
+  alias JasminEx.Routing.Filter
   alias JasminEx.Routing.Group
+  alias JasminEx.Routing.Routable
   alias JasminEx.Routing.State
   alias JasminEx.Routing.User
 
@@ -23,14 +25,11 @@ defmodule JasminEx.Routing.UserTest do
     refute inspect(user) =~ inspect(user.credential.digest)
   end
 
-  test "rejects users without an existing group or with invalid identity fields" do
+  test "rejects users with an invalid group or invalid identity fields" do
     assert {:ok, group} = Group.new(gid: "ops")
 
     assert {:error, :unknown_group} =
              User.new(uid: "u1", username: "alice", secret: "s3cret", group: nil)
-
-    assert {:error, :unknown_group} =
-             User.new(uid: "u1", username: "alice", secret: "s3cret")
 
     assert {:error, :invalid_uid} =
              User.new(
@@ -73,39 +72,49 @@ defmodule JasminEx.Routing.UserTest do
     assert {:error, :unknown_group} = State.put_user(State.new(), alice)
   end
 
-  test "SMPP secret is hashed; password, wrong, unknown, or missing secret fail typed" do
+  test "a user without a group authenticates, routes by user, and never matches a group filter" do
+    assert {:ok, %User{gid: nil} = user} =
+             User.new(uid: "u1", username: "alice", secret: "s3cret")
+
+    assert {:ok, state} = State.put_user(State.new(), user)
+    assert {:ok, %User{uid: "u1"}} = Routing.authenticate_snapshot(state, "alice", "s3cret")
+
+    assert {:error, :invalid_credentials} =
+             Routing.authenticate_snapshot(state, "alice", "wrong")
+
+    attrs = [user: user, source: "1616", destination: "21200000", content: "hi"]
+    assert {:ok, routable} = Routable.new([group: nil] ++ attrs)
+    {:ok, by_user} = Filter.User.new(uid: "u1")
+    {:ok, by_group} = Filter.Group.new(gid: "ops")
+    assert Filter.match?([by_user], routable)
+    refute Filter.match?([by_group], routable)
+
+    {:ok, group} = Group.new(gid: "ops")
+    assert {:error, :invalid_group} = Routable.new([group: group] ++ attrs)
+  end
+
+  test "a gid passed instead of a group is rejected, not ignored" do
+    assert {:error, :unknown_group} =
+             User.new(uid: "u1", username: "alice", secret: "s3cret", gid: "ops")
+  end
+
+  test "a grouped user still fails closed without its group" do
     assert {:ok, group} = Group.new(gid: "ops")
-    assert {:ok, user} = User.new(uid: "u1", username: "alice", secret: "password", group: group)
-    assert {:ok, state} = State.put_group(State.new(), group)
-    assert {:ok, state} = State.put_user(state, user)
+    assert {:ok, user} = User.new(uid: "u1", username: "alice", secret: "s3cret", group: group)
 
-    assert {:error, :invalid_credentials} =
-             Routing.authenticate_smpp_snapshot(state, "alice", "password")
+    assert {:error, :invalid_group} =
+             Routable.new(
+               user: user,
+               group: nil,
+               source: "1616",
+               destination: "21200000",
+               content: "hi"
+             )
 
-    assert {:error, :invalid_secret} = State.set_smpp_secret(state, "u1", "")
-    assert {:error, :unknown_user} = State.set_smpp_secret(state, "missing", "smpp-secret")
-    assert {:ok, state, user} = State.set_smpp_secret(state, "u1", "smpp-secret")
-    assert Credential.verify(user.smpp_credential, "smpp-secret")
-    refute Credential.verify(user.smpp_credential, "password")
-    refute inspect(user) =~ "smpp-secret"
-    refute inspect(user) =~ "password"
+    orphaned = %State{users: %{"u1" => user}}
 
-    assert {:ok, %User{uid: "u1"}} =
-             Routing.authenticate_smpp_snapshot(state, "alice", "smpp-secret")
-
-    before = state
-
-    assert {:error, :invalid_credentials} =
-             Routing.authenticate_smpp_snapshot(state, "alice", "password")
-
-    assert {:error, :invalid_credentials} =
-             Routing.authenticate_smpp_snapshot(state, "alice", "wrong")
-
-    assert {:error, :invalid_credentials} =
-             Routing.authenticate_smpp_snapshot(state, "unknown", "smpp-secret")
-
-    assert state == before
-    assert {:ok, %User{uid: "u1"}} = Routing.authenticate_snapshot(state, "alice", "password")
+    assert {:error, :group_disabled} =
+             Routing.authenticate_snapshot(orphaned, "alice", "s3cret")
   end
 
   test "new and existing users default DLR permissions to true" do
@@ -163,20 +172,5 @@ defmodule JasminEx.Routing.UserTest do
     assert user.http_set_dlr_method == true
     assert {:ok, %User{set_dlr_level: false}} = User.set_dlr_level(user, false)
     assert {:ok, %User{http_set_dlr_method: false}} = User.set_http_set_dlr_method(user, false)
-  end
-
-  test "invalid max_bindings fails typed and leaves the prior quota unchanged" do
-    assert {:ok, group} = Group.new(gid: "ops")
-    assert {:ok, user} = User.new(uid: "u1", username: "alice", secret: "s3cret", group: group)
-    assert {:ok, %User{max_bindings: 2} = user} = User.set_max_bindings(user, 2)
-    assert {:error, :invalid_max_bindings} = User.set_max_bindings(user, -1)
-    assert user.max_bindings == 2
-    assert {:ok, %User{max_bindings: 0}} = User.set_max_bindings(user, 0)
-    assert {:ok, state} = State.put_group(State.new(), group)
-    assert {:ok, state} = State.put_user(state, user)
-    before = state
-    assert {:error, :invalid_max_bindings} = State.set_max_bindings(state, "u1", :nope)
-    assert {:error, :unknown_user} = State.set_max_bindings(state, "missing", 1)
-    assert state == before
   end
 end

@@ -1,15 +1,10 @@
 defmodule JasminEx.MtSubmitPipeline.Production do
   @moduledoc false
 
-  alias JasminEx.Billing.Admission
-  alias JasminEx.Billing.Bill
-  alias JasminEx.Billing.Fingerprint
-  alias JasminEx.Billing.Settlement
   alias JasminEx.Dlr.Config, as: DlrConfig
   alias JasminEx.Dlr.Map, as: DlrMap
   alias JasminEx.Dlr.Request, as: DlrRequest
   alias JasminEx.Messaging.Envelope
-  alias JasminEx.Messaging.RabbitMQ.Publisher
   alias JasminEx.Messaging.WorkQueue
   alias JasminEx.MtSubmitPipeline.ConcatReference
   alias JasminEx.MtSubmitPipeline.ConcatReference.Lease
@@ -34,8 +29,8 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     %{
       validate: &validate/1,
       route: &route(&1, router),
-      bill: &admit(&1, router, opts),
-      dispatch: &dispatch(&1, router, queue, opts)
+      prepare: &prepare(&1, opts),
+      dispatch: &dispatch(&1, queue, opts)
     }
   end
 
@@ -87,44 +82,12 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
-  def admit(message, router, opts) do
-    route = message.route
-    bill_id = message_id(opts)
+  def prepare(message, opts) do
+    message_id = message_id(opts)
 
-    with {:ok, message} <- prepare_multipart(message, bill_id, opts) do
-      admit_prepared(message, router, route, bill_id, opts)
+    with {:ok, message} <- prepare_multipart(message, message_id, opts) do
+      {:ok, Map.put(message, :message_id, message_id)}
     end
-  end
-
-  defp admit_prepared(message, router, route, bill_id, opts) do
-    with {:ok, bill} <-
-           Bill.new(
-             bill_id: bill_id,
-             uid: message.uid,
-             route_order: route.order,
-             rate_minor: route.rate_minor,
-             precharge_percent: route.precharge_percent,
-             segment_count: segment_count(message)
-           ),
-         {:ok, admission} <-
-           Admission.new(bill: bill, ttl_ms: Map.get(opts, :ttl_ms, @default_ttl_ms)) do
-      admit_message(message, router, bill_id, admission)
-    else
-      error ->
-        _ = release_reference(message, opts)
-        error
-    end
-  end
-
-  def compensate(router, message, outcome) do
-    {:ok, settlement} =
-      Settlement.new(
-        bill_id: message.bill_id,
-        fingerprint: message.reservation.fingerprint,
-        outcome: outcome
-      )
-
-    Routing.settle(router, settlement)
   end
 
   def envelope(message, opts \\ %{}) do
@@ -132,7 +95,7 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     now = DateTime.utc_now()
 
     Envelope.new(%{
-      gateway_id: message.bill_id,
+      gateway_id: message.message_id,
       connector_id: message.connector_id,
       attempt: 1,
       max_attempts: Map.get(opts, :max_attempts, @default_max_attempts),
@@ -142,29 +105,11 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     })
   end
 
-  def dispatch(message, router, queue, opts) do
-    case Map.get(message, :multipart) do
-      nil -> dispatch_legacy(message, router, queue, opts)
-      multipart -> dispatch_multipart(message, router, queue, opts, multipart)
-    end
-  end
-
-  defp dispatch_legacy(message, router, queue, opts) do
-    case envelope(message, opts) do
-      {:ok, envelope} ->
-        dispatch_registered(message, router, queue, opts, envelope)
-
-      {:error, reason} ->
-        _ = compensate(router, message, :non_ok)
-        {:error, reason}
-    end
-  end
-
-  defp dispatch_multipart(message, router, queue, opts, multipart) do
+  def dispatch(%{multipart: multipart} = message, queue, opts) do
     with {:ok, envelopes} <- child_envelopes(message, opts, multipart),
          :ok <- register_dlr(message, opts) do
-      router
-      |> SegmentDispatch.run_detailed(queue, message.admission, envelopes)
+      queue
+      |> SegmentDispatch.run(message.message_id, envelopes)
       |> after_multipart_dispatch(message, opts)
     else
       {:ambiguous, reason} ->
@@ -177,12 +122,13 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
-  defp after_multipart_dispatch({:ok, :duplicate} = duplicate, message, opts) do
-    _ = release_reference(message, opts)
-    duplicate
+  def dispatch(message, queue, opts) do
+    with {:ok, envelope} <- envelope(message, opts) do
+      dispatch_registered(message, queue, opts, envelope)
+    end
   end
 
-  defp after_multipart_dispatch({:ok, _result} = ok, _message, _opts), do: ok
+  defp after_multipart_dispatch({:ok, _message_id} = ok, _message, _opts), do: ok
 
   defp after_multipart_dispatch({:error, :pre_publish, reason}, message, opts) do
     _ = release_reference(message, opts)
@@ -193,38 +139,23 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   defp after_multipart_dispatch({:error, :post_publish, reason}, _message, _opts),
     do: {:error, reason}
 
-  defp dispatch_registered(message, router, queue, opts, envelope) do
+  defp dispatch_registered(message, queue, opts, envelope) do
     case register_dlr(message, opts) do
-      :ok ->
-        after_enqueue(WorkQueue.enqueue(queue, envelope), router, message, opts)
-
-      {:error, reason} ->
-        _ = compensate(router, message, :non_ok)
-        {:error, reason}
-
-      {:ambiguous, reason} ->
-        _ = compensate(router, message, :non_ok)
-        {:error, {:ambiguous, reason}}
+      :ok -> after_enqueue(WorkQueue.enqueue(queue, envelope), message, opts)
+      {:error, reason} -> {:error, reason}
+      {:ambiguous, reason} -> {:error, {:ambiguous, reason}}
     end
   end
 
-  defp after_enqueue(:ok, _router, message, _opts), do: {:ok, message.bill_id}
+  defp after_enqueue(:ok, message, _opts), do: {:ok, message.message_id}
 
-  defp after_enqueue(result, router, message, opts) do
-    case enqueue_action(result) do
-      :settle_non_ok ->
-        _ = compensate(router, message, :non_ok)
-        _ = delete_dlr(message, opts)
-        {:error, :non_ok}
+  # The broker may hold the message, so its DLR registration must survive.
+  defp after_enqueue({:ambiguous, _reason} = result, _message, _opts), do: {:error, result}
 
-      :leave_open ->
-        {:error, result}
-    end
+  defp after_enqueue({:error, _reason}, message, opts) do
+    _ = delete_dlr(message, opts)
+    {:error, :non_ok}
   end
-
-  defp enqueue_action({:ambiguous, _} = result), do: Publisher.reservation_action(result)
-  defp enqueue_action({:error, :non_ok} = result), do: Publisher.reservation_action(result)
-  defp enqueue_action({:error, _reason}), do: :settle_non_ok
 
   defp submit_sm(message, opts) do
     submit = %{
@@ -237,18 +168,18 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     if request_receipt?(opts), do: Map.put(submit, :registered_delivery, 1), else: submit
   end
 
-  defp prepare_multipart(%{encoded_short_message: encoded} = message, _bill_id, _opts)
+  defp prepare_multipart(%{encoded_short_message: encoded} = message, _message_id, _opts)
        when byte_size(encoded) <= @max_encoded_octets,
        do: {:ok, message}
 
-  defp prepare_multipart(message, bill_id, opts) do
+  defp prepare_multipart(message, message_id, opts) do
     options = [
       concat: Map.get(opts, :concat, :udh),
       max_segments: Map.get(opts, :max_segments, 5)
     ]
 
     with {:ok, _template} <- plan(message, options ++ [reference: 1]),
-         {:ok, reference, lease} <- allocate_reference(message, bill_id, opts) do
+         {:ok, reference, lease} <- allocate_reference(message, message_id, opts) do
       case plan(message, options ++ [reference: reference]) do
         {:ok, plan} ->
           {:ok, Map.put(message, :multipart, %{plan: plan, reference: reference, lease: lease})}
@@ -267,7 +198,7 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
-  defp allocate_reference(_message, _bill_id, %{reference_allocator: allocator})
+  defp allocate_reference(_message, _message_id, %{reference_allocator: allocator})
        when is_function(allocator, 0) do
     case allocator.() do
       {:ok, reference} when reference in 1..255 -> {:ok, reference, nil}
@@ -281,12 +212,12 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     :throw, _value -> {:error, :concat_reference_unavailable}
   end
 
-  defp allocate_reference(message, bill_id, opts) do
+  defp allocate_reference(message, message_id, opts) do
     store = Map.get(opts, :concat_reference)
 
     allocate_opts =
       [
-        owner_id: lease_owner_id(bill_id),
+        owner_id: lease_owner_id(message_id),
         ttl_ms: Map.get(opts, :concat_reference_ttl_ms, ConcatReference.default_ttl_ms())
       ]
       |> maybe_put_kw(:clock, Map.get(opts, :concat_reference_clock))
@@ -309,32 +240,22 @@ defmodule JasminEx.MtSubmitPipeline.Production do
 
   defp release_lease(_lease, _opts), do: :ok
 
-  defp lease_owner_id(bill_id) do
-    "#{bill_id}:#{Base.url_encode64(:crypto.strong_rand_bytes(8), padding: false)}"
+  defp lease_owner_id(message_id) do
+    "#{message_id}:#{Base.url_encode64(:crypto.strong_rand_bytes(8), padding: false)}"
   end
 
   defp maybe_put_kw(keyword, _key, nil), do: keyword
   defp maybe_put_kw(keyword, key, value), do: Keyword.put(keyword, key, value)
 
-  defp admit_message(%{multipart: %{}} = message, _router, bill_id, admission),
-    do: {:ok, Map.merge(message, %{bill_id: bill_id, admission: admission})}
-
-  defp admit_message(message, router, bill_id, admission) do
-    with {:ok, reservation} <- Routing.admit(router, admission) do
-      {:ok, Map.merge(message, %{bill_id: bill_id, reservation: reservation})}
-    end
-  end
-
   defp segment_count(%{multipart: %{plan: %{count: count}}}), do: count
   defp segment_count(_message), do: 1
 
   defp child_envelopes(message, opts, %{plan: %{segments: segments}}) do
-    {:ok, fingerprint} = Fingerprint.compute(message.admission.bill)
     now = DateTime.utc_now()
     ttl_ms = Map.get(opts, :ttl_ms, @default_ttl_ms)
 
     Enum.reduce_while(segments, {:ok, []}, fn segment, {:ok, envelopes} ->
-      case child_envelope(message, opts, fingerprint, now, ttl_ms, segment) do
+      case child_envelope(message, opts, now, ttl_ms, segment) do
         {:ok, envelope} -> {:cont, {:ok, [envelope | envelopes]}}
         error -> {:halt, error}
       end
@@ -345,11 +266,11 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
-  defp child_envelope(message, opts, fingerprint, now, ttl_ms, segment) do
+  defp child_envelope(message, opts, now, ttl_ms, segment) do
     case segment_submit_sm(message, segment, opts) do
       {:ok, submit_sm} ->
         Envelope.new(%{
-          gateway_id: "#{message.bill_id}:#{segment.index}",
+          gateway_id: "#{message.message_id}:#{segment.index}",
           connector_id: message.connector_id,
           attempt: 1,
           max_attempts: Map.get(opts, :max_attempts, @default_max_attempts),
@@ -357,11 +278,9 @@ defmodule JasminEx.MtSubmitPipeline.Production do
           expires_at: DateTime.to_iso8601(DateTime.add(now, ttl_ms, :millisecond)),
           submit_sm: submit_sm,
           segment: %{
-            bill_id: message.bill_id,
+            message_id: message.message_id,
             index: segment.index,
-            count: segment.count,
-            fingerprint_version: fingerprint.version,
-            fingerprint_digest_base64: Base.encode64(fingerprint.digest)
+            count: segment.count
           }
         })
 
@@ -429,7 +348,7 @@ defmodule JasminEx.MtSubmitPipeline.Production do
         DlrMap.register(
           store,
           %{
-            gateway_id: message.bill_id,
+            gateway_id: message.message_id,
             connector_id: message.connector_id,
             correlation_group: DlrConfig.correlation_group(config, message.connector_id),
             url: request.url,
@@ -448,7 +367,7 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   defp delete_dlr(message, opts) do
     case {Map.get(opts, :dlr_request), Map.get(opts, :dlr_store)} do
       {%DlrRequest{register_callback: true}, store} when not is_nil(store) ->
-        DlrMap.delete_request(store, message.bill_id)
+        DlrMap.delete_request(store, message.message_id)
 
       _other ->
         :ok
@@ -529,6 +448,8 @@ defmodule JasminEx.MtSubmitPipeline.Production do
       :error -> {:error, :unknown_user}
     end
   end
+
+  defp fetch_group(_snapshot, nil), do: {:ok, nil}
 
   defp fetch_group(%{groups: groups}, gid) do
     case Map.fetch(groups, gid) do

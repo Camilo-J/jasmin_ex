@@ -136,6 +136,12 @@ message. Consumers that retry or quarantine also produce v2.
 - [ ] Work and quarantine queues are not assumed to dead-letter rejected v2.
 - [ ] Rollback drains v2 instead of downgrading bytes to version-1 strings.
 
+#### Multipart envelopes
+
+Multipart children are written as version 4 with a `segment` map of
+`message_id`, `index`, and `count`. Version 3 carried billing data and is
+rejected with `:unsupported_version`, so drain version 3 work before upgrading.
+
 ### Rollback
 
 1. Disable publish and consume (`enabled: false`).
@@ -157,9 +163,8 @@ validation and forbid any fitness claim.
 
 ## HTTP send encoding
 
-`POST /send` and `POST /rate` encode or validate the short message **before** routing,
-billing, DLR registration, or queue publish. Invalid payloads never
-reserve balance, decrement quota, register a DLR, or enqueue.
+`POST /send` encodes or validates the short message **before** routing, DLR
+registration, or queue publish. Invalid payloads never register a DLR or enqueue.
 
 Supported HTTP `coding` values are `0`, `1`, `2`, `3`, and `8`:
 
@@ -192,3 +197,31 @@ Typed HTTP 400 bodies keep the existing `error:<reason>\n` contract:
 | `invalid_coding` | `coding` is not 0, 1, 2, 3, or 8 |
 | `invalid_content` | Text cannot be represented, or hex bytes fail the coding's structure |
 | `message_too_long` | Encoded wire octets exceed 254 |
+
+## Users and groups
+
+Groups are optional. Omit `group` when creating a user that stands on its own
+and route it with a user filter. Use a group to disable, delete, or route
+several users together: disabling a group blocks its users, and deleting it
+deletes them. Passing `group: nil` explicitly is rejected with
+`:unknown_group`, so a failed lookup never creates an ungrouped user.
+
+`put_user` replaces the whole user. Pass `group` again when updating a grouped
+user, for example to change its secret; omitting it removes the user from the
+group, including from a disabled one.
+
+## Billing
+
+The gateway does not charge for messages: there are no balances, rates, or
+quotas, and accepting a message does not write routing state.
+
+The previous billing implementation is preserved in git under the tag
+`archive/billing-v1` (`git show archive/billing-v1:lib/jasmin_ex/billing/bill.ex`).
+Use it as a reference rather than restoring it as is: it rewrote the full
+routing snapshot for every message and never pruned settled records.
+
+`JasminEx.MtSubmitPipeline` keeps an optional `:bill` stage that runs after
+routing and before the message is prepared and queued; returning
+`{:error, reason}` stops the submission. It is not wired today. To add billing
+again, return the stage from `MtSubmitPipeline.Production.stages/1` and map its
+`{:bill, reason}` errors to HTTP statuses in `JasminEx.HttpApi.Response`.

@@ -17,7 +17,6 @@ defmodule JasminEx.Application do
   alias JasminEx.Routing.Config, as: RoutingConfig
   alias JasminEx.Routing.Router
   alias JasminEx.Smpp.ConnectorSupervisor
-  alias JasminEx.Smpp.Server
   alias JasminEx.StateStore.Config, as: StateStoreConfig
   alias JasminEx.StateStore.Redix, as: StateStore
 
@@ -34,7 +33,6 @@ defmodule JasminEx.Application do
       messaging_children(messaging_options) ++
       dlr_children(dlr_options) ++
       smpp_children(config, dlr_options) ++
-      smpp_server_children(config) ++
       http_api_children(config, state_store_config, dlr_options)
   end
 
@@ -47,7 +45,6 @@ defmodule JasminEx.Application do
         messaging: Application.get_env(:jasmin_ex, :messaging, []),
         dlr: Application.get_env(:jasmin_ex, :dlr, []),
         smpp_connectors: Application.get_env(:jasmin_ex, :smpp_connectors, []),
-        smpp_server: Application.get_env(:jasmin_ex, :smpp_server, []),
         http_api: Application.get_env(:jasmin_ex, :http_api, [])
       )
 
@@ -235,17 +232,6 @@ defmodule JasminEx.Application do
      }}
   rescue
     _ -> {:error, :invalid_dlr_event}
-  end
-
-  defp smpp_server_children(config) do
-    options = Keyword.get(config, :smpp_server, [])
-    server = Server.Config.new(options)
-
-    if server.enabled do
-      [{Server.Supervisor, [config: server, router: Keyword.get(options, :router, Router)]}]
-    else
-      []
-    end
   end
 
   defp http_api_children(config, state_store_config, dlr_options) do
