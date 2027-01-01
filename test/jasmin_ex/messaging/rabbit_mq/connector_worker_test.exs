@@ -1,16 +1,8 @@
 defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
   use ExUnit.Case, async: true
 
-  alias JasminEx.Billing.Admission
-  alias JasminEx.Billing.Bill
-  alias JasminEx.Billing.Fingerprint
   alias JasminEx.Messaging.{Envelope, SettlementJournal, StateStoreJournal}
   alias JasminEx.Messaging.RabbitMQ.{Config, Connection, ConnectorWorker}
-  alias JasminEx.Routing
-  alias JasminEx.Routing.Config, as: RoutingConfig
-  alias JasminEx.Routing.ConnectorRef
-  alias JasminEx.Routing.Router
-  alias JasminEx.Smpp.ConnectorSupervisor.Instance
   alias JasminEx.Smpp.PDU.Tlv
 
   @future "2099-01-01T00:00:00Z"
@@ -862,11 +854,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       Tlv.encode(sar_msg_ref_num: 42, sar_total_segments: 2, sar_segment_seqnum: 1)
 
     segment = %{
-      bill_id: "bill-parent",
+      message_id: "message-parent",
       index: 1,
-      count: 2,
-      fingerprint_version: 1,
-      fingerprint_digest_base64: Base.encode64(:binary.copy(<<1>>, 32))
+      count: 2
     }
 
     {worker, agent} =
@@ -877,7 +867,6 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
             send(test, {:submitted, env})
             {:error, :disconnected}
           end,
-          settle_segment: fn _, _, _, _ -> {:ok, :duplicate} end,
           republish: republish_ok(agent)
         ]
       end)
@@ -919,8 +908,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
 
     assert {:ok, encoded_retry} = Envelope.encode(next)
     retry_wire = :json.decode(encoded_retry)
-    assert retry_wire["version"] === 3
-    assert retry_wire["segment"]["bill_id"] == "bill-parent"
+    assert retry_wire["version"] === 4
+    assert retry_wire["segment"]["message_id"] == "message-parent"
     assert retry_wire["gateway_id"] == "gw-child"
     assert Process.alive?(worker)
     stop(worker, agent)
@@ -933,11 +922,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
     test = self()
 
     segment = %{
-      bill_id: "bill-parent",
+      message_id: "message-parent",
       index: 2,
-      count: 2,
-      fingerprint_version: 1,
-      fingerprint_digest_base64: Base.encode64(:binary.copy(<<1>>, 32))
+      count: 2
     }
 
     {worker, agent} =
@@ -948,7 +935,6 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
             send(test, {:submitted, env})
             {:error, :disconnected}
           end,
-          settle_segment: fn _, _, _, _ -> {:ok, :duplicate} end,
           republish: republish_ok(agent)
         ]
       end)
@@ -1457,15 +1443,15 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
     end
   end
 
-  describe "v3 segment settlement" do
-    test "persists known SMSC proof before ledger for accepted and rejected", %{config: config} do
-      for {result, outcome, decision, status, dlr_enabled} <- [
-            {{:ok, "smsc-ok"}, :accepted, {:ack, 1, 1}, "ESME_ROK", true},
-            {{:ok, "smsc-ok"}, :accepted, {:ack, 1, 1}, "ESME_ROK", false},
-            {{:error, {:submit_rejected, :ESME_RINVDESTADR}}, :rejected,
-             {:reject, 1, 1, [requeue: false]}, "ESME_RINVDESTADR", true},
-            {{:error, {:submit_rejected, :ESME_RINVDESTADR}}, :rejected,
-             {:reject, 1, 1, [requeue: false]}, "ESME_RINVDESTADR", false}
+  describe "segment outcomes" do
+    test "persists the known SMSC response for accepted and rejected", %{config: config} do
+      for {result, decision, status, dlr_enabled} <- [
+            {{:ok, "smsc-ok"}, {:ack, 1, 1}, "ESME_ROK", true},
+            {{:ok, "smsc-ok"}, {:ack, 1, 1}, "ESME_ROK", false},
+            {{:error, {:submit_rejected, :ESME_RINVDESTADR}}, {:reject, 1, 1, [requeue: false]},
+             "ESME_RINVDESTADR", true},
+            {{:error, {:submit_rejected, :ESME_RINVDESTADR}}, {:reject, 1, 1, [requeue: false]},
+             "ESME_RINVDESTADR", false}
           ] do
         {store, _} = journal_store()
         gateway_id = "gw-seg-known"
@@ -1475,39 +1461,34 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
             [
               store: store,
               submit: fn _ -> result end,
-              settle_segment: settle_after_journal(agent, store, gateway_id, 1),
               dlr_enabled: dlr_enabled,
               dlr_publisher: dlr_publisher(agent, :ok)
             ]
           end)
 
-        {_envelope, payload} = v3_payload(%{gateway_id: gateway_id})
+        {_envelope, payload} = segment_payload(%{gateway_id: gateway_id})
         assert :ok = Fake.deliver(agent, payload)
         assert ConnectorWorker.inflight(worker) == nil
         events = Fake.events(agent)
 
-        assert {:segment_settle, "bill-parent", fingerprint, 1, ^outcome,
-                {:sent, {:ok, known}, _evidence}} = find(events, :segment_settle)
-
-        assert %Fingerprint{version: 1, digest: digest} = fingerprint
-        assert digest == :binary.copy(<<7>>, 32)
-        assert Base.encode64(digest) == digest_b64()
+        assert {:ok, record} = StateStoreJournal.read(store, gateway_id, 1)
+        assert {:ok, known} = SettlementJournal.known_response(record)
         assert known["status"] == status
         assert known["gateway_id"] == gateway_id
+        assert known["message_id"] == "message-parent"
+        assert known["segment_index"] == 1
+        assert known["total_segments"] == 2
         assert decision in events
-        settle_at = Enum.find_index(events, &match?({:segment_settle, _, _, _, _, _}, &1))
         done_at = Enum.find_index(events, &(&1 == decision))
-        assert settle_at < done_at
 
         if dlr_enabled do
           assert {:dlr_publish, "dlr.submit_sm_resp", published} = find(events, :dlr_publish)
           published_map = :json.decode(published)
-          assert published_map["message_id"] == "bill-parent"
+          assert published_map["message_id"] == "message-parent"
           assert published_map["segment_index"] == 1
           assert published_map["total_segments"] == 2
           assert is_integer(published_map["dispatched_at_ms"])
           dlr_at = Enum.find_index(events, &match?({:dlr_publish, _, _}, &1))
-          assert settle_at < dlr_at
           assert dlr_at < done_at
         else
           refute Enum.any?(events, &match?({:dlr_publish, _, _}, &1))
@@ -1517,7 +1498,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       end
     end
 
-    test "unknown SMSC outcome settles uncertain without synthesizing known", %{config: config} do
+    test "unknown SMSC outcome is quarantined without synthesizing a known response", %{
+      config: config
+    } do
       {store, _} = journal_store()
       gateway_id = "gw-seg-unknown"
 
@@ -1526,32 +1509,27 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
           [
             store: store,
             submit: fn _ -> {:unknown, :response_timeout} end,
-            settle_segment: settle_after_journal(agent, store, gateway_id, 1),
             republish: republish_ok(agent)
           ]
         end)
 
-      {_envelope, payload} = v3_payload(%{gateway_id: gateway_id, expires_at: @future})
+      {_envelope, payload} = segment_payload(%{gateway_id: gateway_id, expires_at: @future})
       assert :ok = Fake.deliver(agent, payload)
       assert ConnectorWorker.inflight(worker) == nil
       events = Fake.events(agent)
 
-      assert {:segment_settle, "bill-parent", _fp, 1, :uncertain, {:sent, :none, evidence}} =
-               find(events, :segment_settle)
-
-      assert evidence["stage"] == "post_write"
       assert {:republish, {:quarantine, _env, _ev}} = find(events, :republish)
-      settle_at = Enum.find_index(events, &match?({:segment_settle, _, _, _, _, _}, &1))
       republish_at = Enum.find_index(events, &match?({:republish, {:quarantine, _, _}}, &1))
       ack_at = Enum.find_index(events, &(&1 == {:ack, 1, 1}))
-      assert settle_at < republish_at
       assert republish_at < ack_at
       assert {:ok, record} = StateStoreJournal.read(store, gateway_id, 1)
+      assert record.state == :sent
+      assert record.evidence["stage"] == "post_write"
       assert SettlementJournal.known_response(record) == :none
       stop(worker, agent)
     end
 
-    test "exhausted or expired pre-write settles rejected from journal proof", %{config: config} do
+    test "exhausted or expired pre-write failures are quarantined as not sent", %{config: config} do
       for {overrides, result} <- [
             {%{gateway_id: "gw-seg-max", attempt: 3, max_attempts: 3, expires_at: @future},
              {:error, :disconnected}},
@@ -1566,20 +1544,18 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
             [
               store: store,
               submit: fn _ -> result end,
-              settle_segment: settle_after_journal(agent, store, gateway_id, overrides.attempt),
               republish: republish_ok(agent)
             ]
           end)
 
-        {_envelope, payload} = v3_payload(overrides)
+        {_envelope, payload} = segment_payload(overrides)
         assert :ok = Fake.deliver(agent, payload)
         assert ConnectorWorker.inflight(worker) == nil
         events = Fake.events(agent)
 
-        assert {:segment_settle, "bill-parent", _fp, 1, :rejected, {:not_sent, :none, evidence}} =
-                 find(events, :segment_settle)
-
-        assert evidence["stage"] == "pre_write"
+        assert {:ok, record} = StateStoreJournal.read(store, gateway_id, overrides.attempt)
+        assert record.state == :not_sent
+        assert record.evidence["stage"] == "pre_write"
         assert {:republish, {:quarantine, env, ev}} = find(events, :republish)
         assert env.gateway_id == gateway_id
         assert ev.stage == :pre_write
@@ -1588,7 +1564,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       end
     end
 
-    test "retryable pre-write does not settle and republish failure does not refund", %{
+    test "retryable pre-write failure is republished and acked only after confirm", %{
       config: config
     } do
       for {republish_result, expect_ack?} <- [{:ok, true}, {{:error, :timeout}, false}] do
@@ -1603,7 +1579,6 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
                 Agent.update(submits, &(&1 + 1))
                 {:error, :disconnected}
               end,
-              settle_segment: settle_record(agent),
               republish: fn action ->
                 Fake.record(agent, {:republish, action})
                 republish_result
@@ -1612,7 +1587,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
           end)
 
         {_envelope, payload} =
-          v3_payload(%{
+          segment_payload(%{
             gateway_id: "gw-seg-retry",
             attempt: 1,
             max_attempts: 3,
@@ -1622,12 +1597,10 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
         assert :ok = Fake.deliver(agent, payload)
         _ = ConnectorWorker.inflight(worker)
         events = Fake.events(agent)
-        refute Enum.any?(events, &match?({:segment_settle, _, _, _, _}, &1))
         assert {:republish, {:retry, next}} = find(events, :republish)
         assert next.attempt == 2
         assert next.segment.index == 1
-        assert next.segment.bill_id == "bill-parent"
-        assert next.segment.fingerprint_digest_base64 == digest_b64()
+        assert next.segment.message_id == "message-parent"
         assert Agent.get(submits, & &1) == 1
 
         if expect_ack? do
@@ -1644,30 +1617,28 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       end
     end
 
-    test "known journal persist failure does not settle or ack", %{config: config} do
+    test "known journal persist failure does not ack", %{config: config} do
       table = :ets.new(:seg_ckpt_fail, [:set, :public])
       {:ok, script} = Agent.start_link(fn -> [:ok, {:error, :unavailable}] end)
       store = {ScriptedJournalStore, {table, script}}
       submits = Agent.start_link(fn -> 0 end) |> elem(1)
 
       {worker, agent} =
-        start_bound(config, "alpha", fn agent ->
+        start_bound(config, "alpha", fn _agent ->
           [
             store: store,
             submit: fn _ ->
               Agent.update(submits, &(&1 + 1))
               {:ok, "smsc-ok"}
-            end,
-            settle_segment: settle_record(agent)
+            end
           ]
         end)
 
-      {_envelope, payload} = v3_payload(%{gateway_id: "gw-seg-ckpt"})
+      {_envelope, payload} = segment_payload(%{gateway_id: "gw-seg-ckpt"})
       assert :ok = Fake.deliver(agent, payload)
       _ = ConnectorWorker.inflight(worker)
       assert Agent.get(submits, & &1) == 1
       events = Fake.events(agent)
-      refute Enum.any?(events, &match?({:segment_settle, _, _, _, _}, &1))
       refute Enum.any?(events, &match?({:ack, _, _}, &1))
       refute Enum.any?(events, &match?({:reject, _, _, _}, &1))
       assert {:ok, record} = StateStoreJournal.read(store, "gw-seg-ckpt", 1)
@@ -1676,145 +1647,46 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       stop(worker, agent)
     end
 
-    test "ledger failure keeps known and replays settlement without resubmit", %{config: config} do
-      for {result, outcome, status, decision} <- [
-            {{:ok, "smsc-ok"}, :accepted, "ESME_ROK", {:ack, 1, 1}},
-            {{:error, {:submit_rejected, :ESME_RINVDESTADR}}, :rejected, "ESME_RINVDESTADR",
-             {:reject, 1, 1, [requeue: false]}}
+    test "redelivery of a known response finishes without resubmit", %{config: config} do
+      for {status, decision} <- [
+            {:ESME_ROK, {:ack, 1, 1}},
+            {:ESME_RINVDESTADR, {:reject, 1, 1, [requeue: false]}}
           ] do
         {store, _} = journal_store()
-        submits = Agent.start_link(fn -> 0 end) |> elem(1)
-        {:ok, script} = Agent.start_link(fn -> [{:error, :unavailable}] end)
-        gateway_id = "gw-seg-ledger"
+        gateway_id = "gw-seg-replay"
 
-        extra = fn agent ->
-          [
+        {:ok, recorded} =
+          SettlementJournal.record_known_response(SettlementJournal.dispatching(gateway_id, 1), %{
+            gateway_id: gateway_id,
+            connector_id: "alpha",
+            attempt: 1,
+            smsc_id: "smsc-ok",
+            status: status,
+            observed_at_ms: 1
+          })
+
+        assert :ok = StateStoreJournal.write(store, recorded, 60_000)
+        test = self()
+
+        {worker, agent} =
+          start_bound(config, "alpha",
             store: store,
-            submit: fn _ ->
-              Agent.update(submits, &(&1 + 1))
-              result
-            end,
-            settle_segment: settle_script(agent, script)
-          ]
-        end
+            submit: fn envelope ->
+              send(test, {:submitted, envelope})
+              {:ok, "nope"}
+            end
+          )
 
-        {worker, agent} = start_bound(config, "alpha", extra)
-        {_envelope, payload} = v3_payload(%{gateway_id: gateway_id})
+        {_envelope, payload} = segment_payload(%{gateway_id: gateway_id})
         assert :ok = Fake.deliver(agent, payload)
-        _ = ConnectorWorker.inflight(worker)
-        assert Agent.get(submits, & &1) == 1
-        events = Fake.events(agent)
-        assert {:segment_settle, "bill-parent", _fp, 1, ^outcome} = find(events, :segment_settle)
-        refute Enum.any?(events, &match?({:ack, _, _}, &1))
-        refute Enum.any?(events, &match?({:reject, _, _, _}, &1))
-        assert {:ok, record} = StateStoreJournal.read(store, gateway_id, 1)
-        assert {:ok, known} = SettlementJournal.known_response(record)
-        assert known["status"] == status
+        assert ConnectorWorker.inflight(worker) == nil
+        refute_received {:submitted, _}
+        assert decision in Fake.events(agent)
         stop(worker, agent)
-
-        {worker2, agent2} = start_bound(config, "alpha", extra)
-        assert :ok = Fake.deliver(agent2, payload)
-        assert ConnectorWorker.inflight(worker2) == nil
-        assert Agent.get(submits, & &1) == 1
-        events2 = Fake.events(agent2)
-
-        assert {:segment_settle, "bill-parent", _fp2, 1, ^outcome} =
-                 find(events2, :segment_settle)
-
-        assert decision in events2
-        stop(worker2, agent2)
       end
     end
 
-    test "billing_conflict keeps known without resend or ack", %{config: config} do
-      {store, _} = journal_store()
-      submits = Agent.start_link(fn -> 0 end) |> elem(1)
-
-      {worker, agent} =
-        start_bound(config, "alpha", fn agent ->
-          [
-            store: store,
-            submit: fn _ ->
-              Agent.update(submits, &(&1 + 1))
-              {:ok, "smsc-ok"}
-            end,
-            settle_segment: settle_record(agent, {:error, :billing_conflict})
-          ]
-        end)
-
-      {_envelope, payload} = v3_payload(%{gateway_id: "gw-seg-conflict"})
-      assert :ok = Fake.deliver(agent, payload)
-      _ = ConnectorWorker.inflight(worker)
-      assert Agent.get(submits, & &1) == 1
-      assert Process.alive?(worker)
-      events = Fake.events(agent)
-      assert {:segment_settle, "bill-parent", _fp, 1, :accepted} = find(events, :segment_settle)
-      refute Enum.any?(events, &match?({:ack, _, _}, &1))
-      assert {:ok, record} = StateStoreJournal.read(store, "gw-seg-conflict", 1)
-      assert {:ok, _known} = SettlementJournal.known_response(record)
-      stop(worker, agent)
-    end
-
-    test "missing settle_segment fails closed without a fresh submit", %{config: config} do
-      {store, _} = journal_store()
-      submits = Agent.start_link(fn -> 0 end) |> elem(1)
-      test = self()
-
-      {worker, agent} =
-        start_bound(config, "alpha",
-          store: store,
-          submit: fn env ->
-            Agent.update(submits, &(&1 + 1))
-            send(test, {:submitted, env})
-            {:ok, "smsc-ok"}
-          end
-        )
-
-      {_envelope, payload} = v3_payload(%{gateway_id: "gw-seg-missing"})
-      assert :ok = Fake.deliver(agent, payload)
-      assert {:basic_deliver, ^payload, %{delivery_tag: 1}} = ConnectorWorker.inflight(worker)
-      refute_received {:submitted, _}
-      assert Agent.get(submits, & &1) == 0
-      assert StateStoreJournal.read(store, "gw-seg-missing", 1) == :missing
-      refute Enum.any?(Fake.events(agent), &match?({:ack, _, _}, &1))
-      stop(worker, agent)
-
-      record = SettlementJournal.dispatching("gw-seg-known-missing", 1)
-
-      {:ok, recorded} =
-        SettlementJournal.record_known_response(record, %{
-          gateway_id: "gw-seg-known-missing",
-          connector_id: "alpha",
-          attempt: 1,
-          smsc_id: "smsc-ok",
-          status: :ESME_ROK,
-          observed_at_ms: 1
-        })
-
-      assert :ok = StateStoreJournal.write(store, recorded, 60_000)
-      {_envelope, payload2} = v3_payload(%{gateway_id: "gw-seg-known-missing"})
-
-      {worker2, agent2} =
-        start_bound(config, "alpha",
-          store: store,
-          submit: fn env ->
-            Agent.update(submits, &(&1 + 1))
-            send(test, {:submitted, env})
-            {:ok, "nope"}
-          end
-        )
-
-      assert :ok = Fake.deliver(agent2, payload2)
-      assert {:basic_deliver, ^payload2, %{delivery_tag: 1}} = ConnectorWorker.inflight(worker2)
-      refute_received {:submitted, _}
-      assert Agent.get(submits, & &1) == 0
-      assert {:ok, kept} = StateStoreJournal.read(store, "gw-seg-known-missing", 1)
-      assert {:ok, _} = SettlementJournal.known_response(kept)
-      refute Enum.any?(Fake.events(agent2), &match?({:ack, _, _}, &1))
-      stop(worker2, agent2)
-    end
-
-    test "unresolved dispatch and sent without known settle uncertain without resubmit", %{
+    test "unresolved dispatch and sent without known are quarantined without resubmit", %{
       config: config
     } do
       seeds = [
@@ -1850,55 +1722,22 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
                 Agent.update(submits, &(&1 + 1))
                 {:ok, "should-not-submit"}
               end,
-              settle_segment: settle_after_journal(agent, store, gateway_id, 1),
               republish: republish_ok(agent)
             ]
           end)
 
-        {_envelope, payload} = v3_payload(%{gateway_id: gateway_id, expires_at: @future})
+        {_envelope, payload} = segment_payload(%{gateway_id: gateway_id, expires_at: @future})
         assert :ok = Fake.deliver(agent, payload)
         assert ConnectorWorker.inflight(worker) == nil
         assert Agent.get(submits, & &1) == 0
         events = Fake.events(agent)
 
-        assert {:segment_settle, "bill-parent", _fp, 1, :uncertain, {_state, :none, _evidence}} =
-                 find(events, :segment_settle)
-
-        refute Enum.any?(events, &match?({:segment_settle, _, _, _, :accepted, _}, &1))
         assert {:republish, {:quarantine, _env, _ev}} = find(events, :republish)
         stop(worker, agent)
       end
     end
 
-    test "duplicate and late_ignored settlement finish without resubmit", %{config: config} do
-      for result <- [{:ok, :duplicate}, {:ok, :late_ignored}] do
-        {store, _} = journal_store()
-        submits = Agent.start_link(fn -> 0 end) |> elem(1)
-
-        {worker, agent} =
-          start_bound(config, "alpha", fn agent ->
-            [
-              store: store,
-              submit: fn _ ->
-                Agent.update(submits, &(&1 + 1))
-                {:ok, "smsc-ok"}
-              end,
-              settle_segment: settle_record(agent, result)
-            ]
-          end)
-
-        {_envelope, payload} = v3_payload(%{gateway_id: "gw-seg-dup"})
-        assert :ok = Fake.deliver(agent, payload)
-        assert ConnectorWorker.inflight(worker) == nil
-        assert Agent.get(submits, & &1) == 1
-        events = Fake.events(agent)
-        assert {:segment_settle, "bill-parent", _fp, 1, :accepted} = find(events, :segment_settle)
-        assert {:ack, 1, 1} in events
-        stop(worker, agent)
-      end
-    end
-
-    test "legacy v2 never calls settle_segment and keeps DLR on and off behavior", %{
+    test "single messages keep DLR on and off behavior", %{
       config: config
     } do
       for {dlr_enabled, expect_dlr?} <- [{true, true}, {false, false}] do
@@ -1909,7 +1748,6 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
             [
               store: store,
               submit: fn _ -> {:ok, "smsc-ok"} end,
-              settle_segment: settle_record(agent),
               dlr_enabled: dlr_enabled,
               dlr_publisher: dlr_publisher(agent, :ok)
             ]
@@ -1919,7 +1757,6 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
         assert :ok = Fake.deliver(agent, payload)
         assert ConnectorWorker.inflight(worker) == nil
         events = Fake.events(agent)
-        refute Enum.any?(events, &match?({:segment_settle, _, _, _, _}, &1))
         assert {:ack, 1, 1} in events
 
         if expect_dlr? do
@@ -1935,7 +1772,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       end
     end
 
-    test "DLR publish failure after settlement replays journal and ledger without submit", %{
+    test "DLR publish failure replays the journal without submit", %{
       config: config
     } do
       {store, _} = journal_store()
@@ -1950,18 +1787,16 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
               Agent.update(submits, &(&1 + 1))
               {:ok, "smsc-ok"}
             end,
-            settle_segment: settle_record(agent),
             dlr_enabled: true,
             dlr_publisher: dlr_publisher(agent, {:error, :unroutable})
           ]
         end)
 
-      {_envelope, payload} = v3_payload(%{gateway_id: gateway_id})
+      {_envelope, payload} = segment_payload(%{gateway_id: gateway_id})
       assert :ok = Fake.deliver(agent, payload)
       _ = ConnectorWorker.inflight(worker)
       assert Agent.get(submits, & &1) == 1
       events = Fake.events(agent)
-      assert {:segment_settle, "bill-parent", _fp, 1, :accepted} = find(events, :segment_settle)
       assert {:dlr_publish, "dlr.submit_sm_resp", _} = find(events, :dlr_publish)
       refute Enum.any?(events, &match?({:ack, _, _}, &1))
       assert {:ok, record} = StateStoreJournal.read(store, gateway_id, 1)
@@ -1976,7 +1811,6 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
               Agent.update(submits, &(&1 + 1))
               {:ok, "should-not"}
             end,
-            settle_segment: settle_record(agent),
             dlr_enabled: true,
             dlr_publisher: dlr_publisher(agent, :ok)
           ]
@@ -1986,218 +1820,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       assert ConnectorWorker.inflight(worker2) == nil
       assert Agent.get(submits, & &1) == 1
       events2 = Fake.events(agent2)
-      assert {:segment_settle, "bill-parent", _fp2, 1, :accepted} = find(events2, :segment_settle)
       assert {:dlr_publish, "dlr.submit_sm_resp", _} = find(events2, :dlr_publish)
       assert {:ack, 1, 1} in events2
       stop(worker2, agent2)
-    end
-
-    test "malformed, unsupported, or crashing settle_segment fails closed", %{config: config} do
-      for settle <- [
-            fn _bill, _fp, _index, _outcome -> :ok end,
-            fn _bill, _fp, _index, _outcome -> {:ok} end,
-            fn _bill, _fp, _index, _outcome -> raise "boom" end,
-            fn _bill, _fp, _index, _outcome -> exit(:boom) end
-          ] do
-        {store, _} = journal_store()
-        submits = Agent.start_link(fn -> 0 end) |> elem(1)
-
-        {worker, agent} =
-          start_bound(config, "alpha",
-            store: store,
-            submit: fn _ ->
-              Agent.update(submits, &(&1 + 1))
-              {:ok, "smsc-ok"}
-            end,
-            settle_segment: settle
-          )
-
-        {_envelope, payload} = v3_payload(%{gateway_id: "gw-seg-bad"})
-        assert :ok = Fake.deliver(agent, payload)
-        _ = ConnectorWorker.inflight(worker)
-        assert Process.alive?(worker)
-        assert Agent.get(submits, & &1) == 1
-        refute Enum.any?(Fake.events(agent), &match?({:ack, _, _}, &1))
-        assert {:ok, record} = StateStoreJournal.read(store, "gw-seg-bad", 1)
-        assert {:ok, _} = SettlementJournal.known_response(record)
-        stop(worker, agent)
-      end
-    end
-  end
-
-  describe "production Router settlement" do
-    @describetag :tmp_dir
-
-    test "injected production callback retains, refunds once, and holds uncertain", %{
-      tmp_dir: tmp_dir,
-      config: config
-    } do
-      for {result, outcome, balance, quota, decision} <- [
-            {{:ok, "smsc-ok"}, :accepted, 300, 3, {:ack, 1, 1}},
-            {{:error, {:submit_rejected, :ESME_RINVDESTADR}}, :rejected, 400, 4,
-             {:reject, 1, 1, [requeue: false]}},
-            {{:unknown, :response_timeout}, :uncertain, 300, 3, {:ack, 1, 1}}
-          ] do
-        {router, _routing} = start_production_router(tmp_dir, file: "routing-#{outcome}.json")
-        {admission, reservation, segment} = admit_segments(router, "bill-#{outcome}")
-        settle = production_settle_segment(router)
-        {store, _} = journal_store()
-        submits = Agent.start_link(fn -> 0 end) |> elem(1)
-        gateway_id = "gw-prod-#{outcome}"
-
-        {worker, agent} =
-          start_bound(config, "alpha", fn agent ->
-            [
-              store: store,
-              submit: fn _ ->
-                Agent.update(submits, &(&1 + 1))
-                result
-              end,
-              settle_segment: settle,
-              republish: republish_ok(agent)
-            ]
-          end)
-
-        {_envelope, payload} =
-          valid_payload(%{
-            gateway_id: gateway_id,
-            expires_at: @future,
-            segment: segment
-          })
-
-        assert :ok = Fake.deliver(agent, payload)
-        assert ConnectorWorker.inflight(worker) == nil
-        assert Agent.get(submits, & &1) == 1
-        assert decision in Fake.events(agent)
-        snap = Routing.snapshot(router)
-        assert snap.users["u1"].balance_minor == balance
-        assert snap.users["u1"].submit_quota == quota
-        assert snap.reservations[admission.bill.bill_id].ledger.outcomes[1] == outcome
-        assert reservation.fingerprint.digest != :binary.copy(<<7>>, 32)
-        stop(worker, agent)
-      end
-    end
-
-    test "snapshot failure withholds ACK then recovery settles without another send", %{
-      tmp_dir: tmp_dir,
-      config: config
-    } do
-      for {result, outcome, balance, quota, decision} <- [
-            {{:ok, "smsc-ok"}, :accepted, 300, 3, {:ack, 1, 1}},
-            {{:error, {:submit_rejected, :ESME_RINVDESTADR}}, :rejected, 400, 4,
-             {:reject, 1, 1, [requeue: false]}}
-          ] do
-        {router, routing} =
-          start_production_router(tmp_dir,
-            file: "routing-fail-#{outcome}.json",
-            file_ops: ProductionSnapshotOps
-          )
-
-        {_admission, _reservation, segment} = admit_segments(router, "bill-fail-#{outcome}")
-        before = Routing.snapshot(router)
-        settle = production_settle_segment(router)
-        {store, _} = journal_store()
-        submits = Agent.start_link(fn -> 0 end) |> elem(1)
-        gateway_id = "gw-fail-#{outcome}"
-        dir = Path.dirname(routing.snapshot_path)
-        ProductionSnapshotOps.fail_dir!(dir)
-        on_exit(fn -> ProductionSnapshotOps.clear_dir!(dir) end)
-
-        extra = fn agent ->
-          [
-            store: store,
-            submit: fn _ ->
-              Agent.update(submits, &(&1 + 1))
-              result
-            end,
-            settle_segment: settle,
-            republish: republish_ok(agent)
-          ]
-        end
-
-        {worker, agent} = start_bound(config, "alpha", extra)
-
-        {_envelope, payload} =
-          valid_payload(%{
-            gateway_id: gateway_id,
-            expires_at: @future,
-            segment: segment
-          })
-
-        assert :ok = Fake.deliver(agent, payload)
-        _ = ConnectorWorker.inflight(worker)
-        assert Agent.get(submits, & &1) == 1
-        events = Fake.events(agent)
-        refute Enum.any?(events, &match?({:ack, _, _}, &1))
-        refute Enum.any?(events, &match?({:reject, _, _, _}, &1))
-        assert {:ok, record} = StateStoreJournal.read(store, gateway_id, 1)
-        assert {:ok, _known} = SettlementJournal.known_response(record)
-
-        assert Routing.snapshot(router).users["u1"].balance_minor ==
-                 before.users["u1"].balance_minor
-
-        assert Routing.snapshot(router).users["u1"].submit_quota ==
-                 before.users["u1"].submit_quota
-
-        stop(worker, agent)
-
-        ProductionSnapshotOps.clear_dir!(dir)
-        {worker2, agent2} = start_bound(config, "alpha", extra)
-        assert :ok = Fake.deliver(agent2, payload)
-        assert ConnectorWorker.inflight(worker2) == nil
-        assert Agent.get(submits, & &1) == 1
-        assert decision in Fake.events(agent2)
-        snap = Routing.snapshot(router)
-        assert snap.users["u1"].balance_minor == balance
-        assert snap.users["u1"].submit_quota == quota
-        assert snap.reservations["bill-fail-#{outcome}"].ledger.outcomes[1] == outcome
-        stop(worker2, agent2)
-
-        {worker3, agent3} = start_bound(config, "alpha", extra)
-        assert :ok = Fake.deliver(agent3, payload)
-        assert ConnectorWorker.inflight(worker3) == nil
-        assert Agent.get(submits, & &1) == 1
-        assert decision in Fake.events(agent3)
-        again = Routing.snapshot(router)
-        assert again.users["u1"].balance_minor == balance
-        assert again.users["u1"].submit_quota == quota
-        stop(worker3, agent3)
-      end
-    end
-
-    test "legacy v2 never calls production settlement", %{tmp_dir: tmp_dir, config: config} do
-      {router, _routing} = start_production_router(tmp_dir, file: "routing-v2.json")
-      {_admission, _reservation, _segment} = admit_segments(router, "bill-legacy")
-      before = Routing.snapshot(router)
-      settle = production_settle_segment(router)
-      {store, _} = journal_store()
-      submits = Agent.start_link(fn -> 0 end) |> elem(1)
-
-      {worker, agent} =
-        start_bound(config, "alpha", fn agent ->
-          [
-            store: store,
-            submit: fn _ ->
-              Agent.update(submits, &(&1 + 1))
-              {:ok, "smsc-ok"}
-            end,
-            settle_segment: settle,
-            republish: republish_ok(agent)
-          ]
-        end)
-
-      {_envelope, payload} = valid_payload(%{gateway_id: "gw-v2-prod", expires_at: @future})
-      assert :ok = Fake.deliver(agent, payload)
-      assert ConnectorWorker.inflight(worker) == nil
-      assert Agent.get(submits, & &1) == 1
-      assert {:ack, 1, 1} in Fake.events(agent)
-
-      assert Routing.snapshot(router).users["u1"].balance_minor ==
-               before.users["u1"].balance_minor
-
-      assert Routing.snapshot(router).users["u1"].submit_quota == before.users["u1"].submit_quota
-      assert Routing.snapshot(router).reservations["bill-legacy"].ledger.outcomes == %{}
-      stop(worker, agent)
     end
   end
 
@@ -2259,54 +1884,16 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
     {envelope, payload}
   end
 
-  defp v3_payload(overrides) do
-    valid_payload(Map.put_new(overrides, :segment, segment_bind()))
+  defp segment_payload(overrides) do
+    valid_payload(Map.put_new(overrides, :segment, parent_segment()))
   end
 
-  defp segment_bind do
+  defp parent_segment do
     %{
-      bill_id: "bill-parent",
+      message_id: "message-parent",
       index: 1,
-      count: 2,
-      fingerprint_version: 1,
-      fingerprint_digest_base64: digest_b64()
+      count: 2
     }
-  end
-
-  defp digest_b64, do: Base.encode64(:binary.copy(<<7>>, 32))
-
-  defp settle_record(agent, result \\ {:ok, :duplicate}) do
-    fn bill_id, fingerprint, index, outcome ->
-      Fake.record(agent, {:segment_settle, bill_id, fingerprint, index, outcome})
-      result
-    end
-  end
-
-  defp settle_script(agent, script) do
-    fn bill_id, fingerprint, index, outcome ->
-      Fake.record(agent, {:segment_settle, bill_id, fingerprint, index, outcome})
-
-      Agent.get_and_update(script, fn
-        [result | rest] -> {result, rest}
-        [] -> {{:ok, :duplicate}, []}
-      end)
-    end
-  end
-
-  defp settle_after_journal(agent, store, gateway_id, attempt, result \\ {:ok, :duplicate}) do
-    fn bill_id, fingerprint, index, outcome ->
-      journal =
-        case StateStoreJournal.read(store, gateway_id, attempt) do
-          {:ok, record} ->
-            {record.state, SettlementJournal.known_response(record), record.evidence}
-
-          other ->
-            other
-        end
-
-      Fake.record(agent, {:segment_settle, bill_id, fingerprint, index, outcome, journal})
-      result
-    end
   end
 
   defp v2_payload(message, envelope_overrides, submit_overrides \\ %{}) do
@@ -2379,107 +1966,5 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
   defp stop(worker, agent) do
     if Process.alive?(worker), do: GenServer.stop(worker)
     Agent.stop(agent)
-  end
-
-  defp production_settle_segment(router) do
-    opts =
-      production_connector_config(1111)
-      |> Keyword.put(:messaging, production_messaging())
-      |> Keyword.put(:router, router)
-
-    assert {:ok, {_flags, [_forwarder, _client, worker]}} = Instance.init(opts)
-    assert {Instance, :start_worker, [worker_opts, "connector-1111"]} = worker.start
-    settle = worker_opts[:settle_segment]
-    assert is_function(settle, 4)
-    settle
-  end
-
-  defp start_production_router(tmp_dir, opts) do
-    config =
-      RoutingConfig.new(
-        snapshot_path: Path.join(tmp_dir, Keyword.get(opts, :file, "routing-v1.json")),
-        file_ops: Keyword.get(opts, :file_ops)
-      )
-
-    router = start_supervised!({Router, name: nil, config: config}, id: make_ref())
-    {:ok, group} = Routing.put_group(router, gid: "ops")
-
-    {:ok, _} =
-      Routing.put_user(router,
-        uid: "u1",
-        username: "alice",
-        secret: "s3cret",
-        group: group,
-        balance_minor: 500,
-        submit_quota: 5
-      )
-
-    {:ok, connector} = ConnectorRef.new("smpp-t")
-
-    {:ok, _} =
-      Routing.put_route(router,
-        kind: :static,
-        order: 10,
-        connector: connector,
-        filters: [],
-        rate_minor: 100,
-        precharge_percent: 10
-      )
-
-    {router, config}
-  end
-
-  defp admit_segments(router, bill_id) do
-    {:ok, bill} =
-      Bill.new(
-        bill_id: bill_id,
-        uid: "u1",
-        route_order: 10,
-        rate_minor: 100,
-        precharge_percent: 10,
-        segment_count: 2
-      )
-
-    {:ok, admission} = Admission.new(bill: bill, ttl_ms: 86_400_000)
-    assert {:ok, reservation} = Routing.admit_segments(router, admission)
-    fingerprint = reservation.fingerprint
-    refute fingerprint.digest == :binary.copy(<<7>>, 32)
-
-    segment = %{
-      bill_id: bill_id,
-      index: 1,
-      count: 2,
-      fingerprint_version: 1,
-      fingerprint_digest_base64: Base.encode64(fingerprint.digest)
-    }
-
-    {admission, reservation, segment}
-  end
-
-  defp production_messaging do
-    [
-      enabled: true,
-      host: "broker.example",
-      username: "app",
-      password: "secret",
-      queue_prefix: "jasmin.work"
-    ]
-  end
-
-  defp production_connector_config(port) do
-    [
-      connector_id: "connector-#{port}",
-      host: ~c"localhost",
-      port: port,
-      system_id: "user",
-      password: "pw",
-      system_type: "type",
-      bind_as: :transmitter,
-      heartbeat_ms: 10_000,
-      response_timeout_ms: 100,
-      reconnect_base_ms: 5,
-      reconnect_cap_ms: 5,
-      reconnect_jitter: false
-    ]
   end
 end

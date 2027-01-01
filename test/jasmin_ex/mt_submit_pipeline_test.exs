@@ -16,26 +16,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
   alias JasminEx.Routing.Router
   alias JasminEx.Smpp.PDU.Tlv
 
-  defmodule SnapshotFailingOps do
-    @moduledoc false
-    alias JasminEx.Routing.FileOps
-
-    def fail_dir!(dir), do: :persistent_term.put({__MODULE__, dir}, true)
-    def clear_dir!(dir), do: :persistent_term.erase({__MODULE__, dir})
-    def mkdir_p(path), do: FileOps.mkdir_p(path)
-    def chmod(path, mode), do: FileOps.chmod(path, mode)
-    def read(path), do: FileOps.read(path)
-    def fsync(path), do: FileOps.fsync(path)
-    def rename(from, to), do: FileOps.rename(from, to)
-
-    def write(path, data) do
-      if :persistent_term.get({__MODULE__, Path.dirname(path)}, false),
-        do: {:error, :eio},
-        else: FileOps.write(path, data)
-    end
-  end
-
-  test "runs validate, intercept, route, qos, bill, then billed dispatch" do
+  test "runs validate, intercept, route, qos, bill, prepare, then dispatch" do
     {:ok, order} = Agent.start_link(fn -> [] end)
 
     stages = %{
@@ -44,40 +25,53 @@ defmodule JasminEx.MtSubmitPipelineTest do
       route: spy(order, :route),
       qos: spy(order, :qos),
       bill: spy(order, :bill, fn msg -> Map.put(msg, :billed, true) end),
+      prepare: spy(order, :prepare, fn msg -> Map.put(msg, :prepared, true) end),
       dispatch: spy(order, :dispatch, fn msg -> {:dispatched, msg} end)
     }
 
     input = %{uid: "u1", destination: "123", content: "hello"}
     assert {:ok, {:dispatched, result}} = MtSubmitPipeline.run(input, stages)
-    assert Agent.get(order, & &1) == [:validate, :intercept, :route, :qos, :bill, :dispatch]
+
+    assert Agent.get(order, & &1) ==
+             [:validate, :intercept, :route, :qos, :bill, :prepare, :dispatch]
+
     assert result.billed
+    assert result.prepared
     assert result.content == "hello"
   end
 
-  test "omitted interceptor and qos stay no-ops and still bill then dispatch" do
+  test "omitted interceptor, qos, and bill stay no-ops" do
     {:ok, order} = Agent.start_link(fn -> [] end)
 
     stages = %{
       validate: spy(order, :validate),
       route: spy(order, :route, fn msg -> Map.put(msg, :connector, "c1") end),
-      bill: spy(order, :bill, fn msg -> Map.put(msg, :billed, true) end),
+      prepare: spy(order, :prepare),
       dispatch: spy(order, :dispatch, fn msg -> {:dispatched, msg} end)
     }
 
     input = %{uid: "u2", destination: "555", content: "ping"}
     assert {:ok, {:dispatched, result}} = MtSubmitPipeline.run(input, stages)
-    assert Agent.get(order, & &1) == [:validate, :route, :bill, :dispatch]
-
-    assert result == %{
-             uid: "u2",
-             destination: "555",
-             content: "ping",
-             connector: "c1",
-             billed: true
-           }
+    assert Agent.get(order, & &1) == [:validate, :route, :prepare, :dispatch]
+    assert result == %{uid: "u2", destination: "555", content: "ping", connector: "c1"}
   end
 
-  test "invalid input fails at validate and does not route, bill, or dispatch" do
+  test "a failing bill stage stops before prepare and dispatch" do
+    {:ok, order} = Agent.start_link(fn -> [] end)
+
+    stages = %{
+      validate: spy(order, :validate),
+      route: spy(order, :route),
+      bill: fn _msg -> {:error, :insufficient_balance} end,
+      prepare: spy(order, :prepare),
+      dispatch: spy(order, :dispatch)
+    }
+
+    assert {:error, {:bill, :insufficient_balance}} = MtSubmitPipeline.run(%{uid: "u3"}, stages)
+    assert Agent.get(order, & &1) == [:validate, :route]
+  end
+
+  test "invalid input fails at validate and does not route, prepare, or dispatch" do
     {:ok, order} = Agent.start_link(fn -> [] end)
 
     stages = %{
@@ -88,7 +82,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
       intercept: spy(order, :intercept),
       route: spy(order, :route),
       qos: spy(order, :qos),
-      bill: spy(order, :bill),
+      prepare: spy(order, :prepare),
       dispatch: spy(order, :dispatch)
     }
 
@@ -96,7 +90,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
     assert Agent.get(order, & &1) == [:validate]
   end
 
-  test "a different validate error still skips route, bill, and dispatch" do
+  test "a different validate error still skips route, prepare, and dispatch" do
     {:ok, order} = Agent.start_link(fn -> [] end)
 
     stages = %{
@@ -105,7 +99,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
         {:error, :missing_destination}
       end,
       route: spy(order, :route),
-      bill: spy(order, :bill),
+      prepare: spy(order, :prepare),
       dispatch: spy(order, :dispatch)
     }
 
@@ -120,7 +114,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
     stages = %{
       route: spy(order, :route),
-      bill: spy(order, :bill),
+      prepare: spy(order, :prepare),
       dispatch: spy(order, :dispatch)
     }
 
@@ -135,7 +129,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
     stages = %{
       validate: spy(order, :validate),
-      bill: spy(order, :bill),
+      prepare: spy(order, :prepare),
       dispatch: spy(order, :dispatch)
     }
 
@@ -145,7 +139,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
     assert Agent.get(order, & &1) == [:validate]
   end
 
-  test "missing bill returns typed error without later stages" do
+  test "missing prepare returns typed error without later stages" do
     {:ok, order} = Agent.start_link(fn -> [] end)
 
     stages = %{
@@ -154,7 +148,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
       dispatch: spy(order, :dispatch)
     }
 
-    assert {:error, {:bill, :missing_port}} =
+    assert {:error, {:prepare, :missing_port}} =
              MtSubmitPipeline.run(%{uid: "u6", destination: "3", content: "z"}, stages)
 
     assert Agent.get(order, & &1) == [:validate, :route]
@@ -166,13 +160,13 @@ defmodule JasminEx.MtSubmitPipelineTest do
     stages = %{
       validate: spy(order, :validate),
       route: spy(order, :route),
-      bill: spy(order, :bill)
+      prepare: spy(order, :prepare)
     }
 
     assert {:error, {:dispatch, :missing_port}} =
              MtSubmitPipeline.run(%{uid: "u7", destination: "4", content: "w"}, stages)
 
-    assert Agent.get(order, & &1) == [:validate, :route, :bill]
+    assert Agent.get(order, & &1) == [:validate, :route, :prepare]
   end
 
   defmodule FakeQueue do
@@ -267,7 +261,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
       refute_secret({:ok, "mid-submit"})
     end
 
-    test "happy path returns one secret-free message id used by bill and envelope", %{
+    test "happy path returns one secret-free message id used by the envelope", %{
       tmp_dir: tmp_dir
     } do
       {router, queue} = start_pipeline(tmp_dir)
@@ -286,8 +280,6 @@ defmodule JasminEx.MtSubmitPipelineTest do
                registered_delivery: 0
              }
 
-      snapshot = Routing.snapshot(router)
-      assert snapshot.reservations["mid-1"].state == :open
       refute_secret({:ok, "mid-1"})
     end
 
@@ -369,17 +361,16 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert envelope.submit_sm.short_message == <<0x00, 0x48, 0x00, 0x69>>
     end
 
-    test "ASCII rejects unrepresentable text before routing or billing", %{tmp_dir: tmp_dir} do
+    test "ASCII rejects unrepresentable text before routing", %{tmp_dir: tmp_dir} do
       {router, queue} = start_pipeline(tmp_dir)
       opts = opts(router, queue, "mid-ascii")
       input = Map.merge(valid_input(), %{content: "é", coding: 1})
 
       assert {:error, {:validate, :invalid_content}} = MtSubmitPipeline.submit(input, opts)
       assert FakeQueue.envelopes(queue) == []
-      assert Routing.snapshot(router).reservations == %{}
     end
 
-    test "255 encoded GSM octets use multipart billing and dispatch", %{tmp_dir: tmp_dir} do
+    test "255 encoded GSM octets use multipart dispatch", %{tmp_dir: tmp_dir} do
       {router, queue} = start_pipeline(tmp_dir)
       opts = opts(router, queue, "mid-long")
       input = Map.put(valid_input(), :content, String.duplicate("a", 255))
@@ -405,8 +396,6 @@ defmodule JasminEx.MtSubmitPipelineTest do
                %Envelope{max_attempts: 7, segment: %{count: 2}}
              ] =
                FakeQueue.envelopes(queue)
-
-      assert Routing.snapshot(router).reservations["mid-long"].ledger.count == 2
     end
 
     test "254 encoded GSM octets are accepted", %{tmp_dir: tmp_dir} do
@@ -438,20 +427,20 @@ defmodule JasminEx.MtSubmitPipelineTest do
       refute_receive :allocated
     end
 
-    test "an unavailable multipart allocator leaves billing and queue untouched", %{
+    test "an unavailable multipart allocator leaves routing and queue untouched", %{
       tmp_dir: tmp_dir
     } do
       {router, queue} = start_pipeline(tmp_dir)
       before = Routing.snapshot(router)
 
-      assert {:error, {:bill, :concat_reference_unavailable}} =
+      assert {:error, {:prepare, :concat_reference_unavailable}} =
                MtSubmitPipeline.submit(
                  Map.put(valid_input(), :content, String.duplicate("a", 255)),
                  opts(router, queue, "mid-unavailable")
                  |> Map.put(:reference_allocator, fn -> {:error, :unavailable} end)
                )
 
-      assert {:error, {:bill, :concat_reference_exhausted}} =
+      assert {:error, {:prepare, :concat_reference_exhausted}} =
                MtSubmitPipeline.submit(
                  Map.put(valid_input(), :content, String.duplicate("a", 255)),
                  opts(router, queue, "mid-callback-exhausted")
@@ -462,7 +451,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert Routing.snapshot(router) == before
     end
 
-    test "allocator callback faults fail closed before multipart admission", %{tmp_dir: tmp_dir} do
+    test "allocator callback faults fail closed before multipart dispatch", %{tmp_dir: tmp_dir} do
       callbacks = [
         raised: fn -> raise "probe" end,
         exited: fn -> exit(:probe) end,
@@ -483,61 +472,14 @@ defmodule JasminEx.MtSubmitPipelineTest do
             )
           end)
 
-        assert {:ok, {:error, {:bill, :concat_reference_unavailable}}} = Task.yield(task)
+        assert {:ok, {:error, {:prepare, :concat_reference_unavailable}}} = Task.yield(task)
         assert FakeQueue.envelopes(queue) == []
         assert Routing.snapshot(router) == before
       end
     end
 
-    test "admission snapshot failure queues nothing and accepts a retry with a new callback plan",
-         %{
-           tmp_dir: tmp_dir
-         } do
-      {router, queue} =
-        start_pipeline(tmp_dir,
-          file: "routing-snapshot-failure.json",
-          file_ops: SnapshotFailingOps
-        )
-
-      {:ok, references} = Agent.start_link(fn -> 0 end)
-
-      callback = fn ->
-        Agent.get_and_update(references, fn reference ->
-          next = reference + 1
-          {{:ok, next}, next}
-        end)
-      end
-
-      before = Routing.snapshot(router)
-      SnapshotFailingOps.fail_dir!(tmp_dir)
-      on_exit(fn -> SnapshotFailingOps.clear_dir!(tmp_dir) end)
-
-      assert {:error, {:dispatch, :snapshot_failed}} =
-               MtSubmitPipeline.submit(
-                 Map.put(valid_input(), :content, String.duplicate("a", 255)),
-                 opts(router, queue, "mid-snapshot")
-                 |> Map.put(:reference_allocator, callback)
-               )
-
-      assert FakeQueue.envelopes(queue) == []
-      assert Routing.snapshot(router) == before
-
-      SnapshotFailingOps.clear_dir!(tmp_dir)
-
-      assert {:ok, "mid-snapshot"} =
-               MtSubmitPipeline.submit(
-                 Map.put(valid_input(), :content, String.duplicate("a", 255)),
-                 opts(router, queue, "mid-snapshot")
-                 |> Map.put(:reference_allocator, callback)
-               )
-
-      assert [first, second] = FakeQueue.envelopes(queue)
-      assert <<5, 0, 3, 2, 2, 1, _::binary>> = first.submit_sm.short_message
-      assert <<5, 0, 3, 2, 2, 2, _::binary>> = second.submit_sm.short_message
-    end
-
     test "one allocator sequences UDH and SAR multipart references", %{tmp_dir: tmp_dir} do
-      {router, queue} = start_pipeline(tmp_dir, submit_quota: 5)
+      {router, queue} = start_pipeline(tmp_dir)
       {:ok, allocator_pid} = ConcatReferenceMemory.start_link(name: nil)
       allocator = ConcatReferenceMemory.store(allocator_pid)
       input = Map.put(valid_input(), :content, String.duplicate("a", 255))
@@ -566,7 +508,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
     test "exhausted destination fails closed while other destinations keep allocating", %{
       tmp_dir: tmp_dir
     } do
-      {router, queue} = start_pipeline(tmp_dir, submit_quota: 5)
+      {router, queue} = start_pipeline(tmp_dir)
       {:ok, allocator_pid} = ConcatReferenceMemory.start_link(name: nil)
       allocator = ConcatReferenceMemory.store(allocator_pid)
       clock = fn -> 1_000_000 end
@@ -579,7 +521,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
       input = Map.put(valid_input(), :content, String.duplicate("a", 255))
       before = Routing.snapshot(router)
 
-      assert {:error, {:bill, :concat_reference_exhausted}} =
+      assert {:error, {:prepare, :concat_reference_exhausted}} =
                MtSubmitPipeline.submit(
                  input,
                  opts(router, queue, "mid-exhausted")
@@ -600,7 +542,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
     test "post-publish uncertain or partial failure retains the multipart lease until TTL expiry",
          %{tmp_dir: tmp_dir} do
-      {router, _queue} = start_pipeline(tmp_dir, submit_quota: 10)
+      {router, _queue} = start_pipeline(tmp_dir)
       {:ok, allocator_pid} = ConcatReferenceMemory.start_link(name: nil)
       allocator = ConcatReferenceMemory.store(allocator_pid)
       {:ok, clock_agent} = Agent.start_link(fn -> 1_000_000 end)
@@ -637,34 +579,29 @@ defmodule JasminEx.MtSubmitPipelineTest do
                ConcatReference.allocate(allocator, "21200000", ttl_ms: 60_000, clock: clock)
     end
 
-    test "pre-publish admission snapshot failure releases the durable lease immediately", %{
+    test "pre-publish DLR registration failure releases the durable lease immediately", %{
       tmp_dir: tmp_dir
     } do
-      {router, queue} =
-        start_pipeline(tmp_dir,
-          file: "routing-durable-snapshot-failure.json",
-          file_ops: SnapshotFailingOps
-        )
-
+      {router, queue} = start_pipeline(tmp_dir)
       {:ok, allocator_pid} = ConcatReferenceMemory.start_link(name: nil)
       allocator = ConcatReferenceMemory.store(allocator_pid)
       clock = fn -> 1_000_000 end
-
-      SnapshotFailingOps.fail_dir!(tmp_dir)
-      on_exit(fn -> SnapshotFailingOps.clear_dir!(tmp_dir) end)
-
+      {store, log} = dlr_store(put: {:error, :unavailable})
+      dlr = dlr_request!(%{"dlr" => "yes", "dlr-url" => "http://example.com/dlr"})
       input = Map.put(valid_input(), :content, String.duplicate("a", 255))
 
-      assert {:error, {:dispatch, :snapshot_failed}} =
+      assert {:error, {:dispatch, :unavailable}} =
                MtSubmitPipeline.submit(
                  input,
-                 opts(router, queue, "mid-prepub-fail")
+                 dlr_opts(router, queue, "mid-prepub-fail", store, log, dlr)
                  |> Map.merge(%{
                    concat_reference: allocator,
                    concat_reference_ttl_ms: 60_000,
                    concat_reference_clock: clock
                  })
                )
+
+      assert FakeQueue.envelopes(queue) == []
 
       # Ref 1 was released while cursor stays at 1, so we can allocate 2..255 AND ref 1 (all 255 available)
       refs =
@@ -680,7 +617,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert List.last(refs) == 1
     end
 
-    test "multipart pipeline dispatch stops on a definitive rejection and refunds its suffix", %{
+    test "multipart pipeline dispatch stops on a definitive rejection", %{
       tmp_dir: tmp_dir
     } do
       {router, _queue} = start_pipeline(tmp_dir)
@@ -698,9 +635,6 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert [first, second] = ScriptedQueue.envelopes(queue)
       assert first.segment.index == 1
       assert second.segment.index == 2
-      assert Routing.snapshot(router).segment_dispatches["mid-partial"].phase == :closed
-      assert Routing.snapshot(router).users["u1"].balance_minor == 400
-      assert Routing.snapshot(router).users["u1"].submit_quota == 2
     end
 
     test "hex with invalid UCS2 structure is invalid_content not malformed_hex", %{
@@ -722,7 +656,6 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert {:error, {:validate, :invalid_content}} = MtSubmitPipeline.submit(odd, opts)
       assert {:error, {:validate, :invalid_content}} = MtSubmitPipeline.submit(unpaired, opts)
       assert FakeQueue.envelopes(queue) == []
-      assert Routing.snapshot(router).reservations == %{}
     end
 
     test "hex GSM dangling escape is invalid_content", %{tmp_dir: tmp_dir} do
@@ -769,10 +702,9 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert {:error, {:validate, :unknown_field}} = MtSubmitPipeline.submit(secret, opts)
       refute_secret({:error, {:validate, :unknown_field}})
       assert FakeQueue.envelopes(queue) == []
-      assert Routing.snapshot(router).reservations == %{}
     end
 
-    test "route failure is typed and does not bill or dispatch", %{tmp_dir: tmp_dir} do
+    test "route failure is typed and does not dispatch", %{tmp_dir: tmp_dir} do
       {router, queue} = start_pipeline(tmp_dir)
       opts = opts(router, queue, "mid-r")
       miss = Map.put(valid_input(), :to, "999")
@@ -780,27 +712,9 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert {:error, {:route, :no_route}} = MtSubmitPipeline.submit(miss, opts)
       refute_secret({:error, {:route, :no_route}})
       assert FakeQueue.envelopes(queue) == []
-      assert Routing.snapshot(router).reservations == %{}
     end
 
-    test "billing failures are typed and do not dispatch", %{tmp_dir: tmp_dir} do
-      {router, queue} = start_pipeline(tmp_dir, balance_minor: 50)
-      opts = opts(router, queue, "mid-b")
-
-      assert {:error, {:bill, :insufficient_balance}} =
-               MtSubmitPipeline.submit(valid_input(), opts)
-
-      {router_q, queue_q} = start_pipeline(tmp_dir, file: "routing-q.json", submit_quota: 0)
-
-      assert {:error, {:bill, :insufficient_quota}} =
-               MtSubmitPipeline.submit(valid_input(), opts(router_q, queue_q, "mid-q"))
-
-      refute_secret({:error, {:bill, :insufficient_quota}})
-      assert FakeQueue.envelopes(queue) == []
-      assert FakeQueue.envelopes(queue_q) == []
-    end
-
-    test "definite enqueue failure settles non_ok and is typed without secrets", %{
+    test "definite enqueue failure is typed without secrets", %{
       tmp_dir: tmp_dir
     } do
       {router, queue} = start_pipeline(tmp_dir, queue_reply: {:error, :non_ok})
@@ -808,13 +722,10 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert {:error, {:dispatch, :non_ok}} =
                MtSubmitPipeline.submit(valid_input(), opts(router, queue, "mid-nack"))
 
-      snapshot = Routing.snapshot(router)
-      assert snapshot.reservations == %{}
-      assert snapshot.tombstones["mid-nack"].state == :settled_non_ok
       refute_secret({:error, {:dispatch, :non_ok}})
     end
 
-    test "map write happens after admission and before MT enqueue", %{tmp_dir: tmp_dir} do
+    test "map write happens before MT enqueue", %{tmp_dir: tmp_dir} do
       {router, queue} = start_pipeline(tmp_dir)
       {store, log} = dlr_store()
       dlr = dlr_request!(%{"dlr" => "yes", "dlr-url" => "http://example.com/dlr"})
@@ -837,10 +748,9 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert record.closed_retention_s == 3_600
       assert record.expiry_s == 10_800
       assert [%Envelope{gateway_id: "mid-map"}] = FakeQueue.envelopes(queue)
-      assert Routing.snapshot(router).reservations["mid-map"].state == :open
     end
 
-    test "definite or ambiguous map-write failure does not enqueue and compensates", %{
+    test "definite or ambiguous map-write failure does not enqueue", %{
       tmp_dir: tmp_dir
     } do
       for reply <- [{:error, :unavailable}, {:ambiguous, :timeout}] do
@@ -856,12 +766,10 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
         assert Agent.get(log, & &1) == [:register]
         assert FakeQueue.envelopes(queue) == []
-        assert Routing.snapshot(router).reservations == %{}
-        assert Routing.snapshot(router).tombstones["mid-fail"].state == :settled_non_ok
       end
     end
 
-    test "definite MT enqueue failure compensates and best-effort deletes the map", %{
+    test "definite MT enqueue failure best-effort deletes the map", %{
       tmp_dir: tmp_dir
     } do
       {router, queue} = start_pipeline(tmp_dir, queue_reply: {:error, :non_ok})
@@ -876,11 +784,9 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
       assert Agent.get(log, & &1) == [:register, :enqueue, :delete]
       assert DlrMap.fetch_request(store, "mid-nack-dlr", {DlrClock, 1_000}) == :missing
-      assert Routing.snapshot(router).reservations == %{}
-      assert Routing.snapshot(router).tombstones["mid-nack-dlr"].state == :settled_non_ok
     end
 
-    test "ambiguous MT publication retains map and open reservation", %{tmp_dir: tmp_dir} do
+    test "ambiguous MT publication retains the map", %{tmp_dir: tmp_dir} do
       {router, queue} = start_pipeline(tmp_dir, queue_reply: {:ambiguous, :timeout})
       {store, log} = dlr_store()
       dlr = dlr_request!(%{"dlr" => "yes", "dlr-url" => "http://example.com/dlr"})
@@ -893,7 +799,6 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
       assert Agent.get(log, & &1) == [:register, :enqueue]
       assert {:ok, _record} = DlrMap.fetch_request(store, "mid-amb-dlr", {DlrClock, 1_000})
-      assert Routing.snapshot(router).reservations["mid-amb-dlr"].state == :open
       refute Agent.get(log, & &1) |> Enum.member?(:delete)
     end
 
@@ -911,7 +816,6 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert Agent.get(log, & &1) == []
       assert DlrMap.fetch_request(store, "mid-noroute", {DlrClock, 1_000}) == :missing
       assert FakeQueue.envelopes(queue) == []
-      assert Routing.snapshot(router).reservations == %{}
     end
 
     test "dlr=yes without URL writes no map but sets registered_delivery", %{tmp_dir: tmp_dir} do
@@ -996,7 +900,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
       assert List.first(Agent.get(log, & &1)) == :register
     end
 
-    test "multipart DLR store failure aborts before billing admission or enqueue", %{
+    test "multipart DLR store failure aborts before enqueue", %{
       tmp_dir: tmp_dir
     } do
       {router, queue} = start_pipeline(tmp_dir)
@@ -1010,38 +914,12 @@ defmodule JasminEx.MtSubmitPipelineTest do
 
       assert {:error, {:dispatch, :unavailable}} = MtSubmitPipeline.submit(input, opts)
       assert FakeQueue.envelopes(queue) == []
-      assert Routing.snapshot(router).reservations == %{}
-    end
-
-    test "ambiguous enqueue leaves the billing reservation open", %{tmp_dir: tmp_dir} do
-      {router, queue} = start_pipeline(tmp_dir, queue_reply: {:ambiguous, :timeout})
-
-      assert {:error, {:dispatch, {:ambiguous, :timeout}}} =
-               MtSubmitPipeline.submit(valid_input(), opts(router, queue, "mid-to"))
-
-      snapshot = Routing.snapshot(router)
-      assert snapshot.reservations["mid-to"].state == :open
-      assert snapshot.tombstones == %{}
-
-      {router2, queue2} =
-        start_pipeline(tmp_dir,
-          file: "routing-cc.json",
-          queue_reply: {:ambiguous, :channel_closed}
-        )
-
-      assert {:error, {:dispatch, {:ambiguous, :channel_closed}}} =
-               MtSubmitPipeline.submit(valid_input(), opts(router2, queue2, "mid-cc"))
-
-      assert Routing.snapshot(router2).reservations["mid-cc"].state == :open
     end
   end
 
   defp start_pipeline(tmp_dir, opts \\ []) do
     config =
-      Config.new(
-        snapshot_path: Path.join(tmp_dir, Keyword.get(opts, :file, "routing.json")),
-        file_ops: Keyword.get(opts, :file_ops)
-      )
+      Config.new(snapshot_path: Path.join(tmp_dir, Keyword.get(opts, :file, "routing.json")))
 
     router = start_supervised!({Router, name: nil, config: config}, id: make_ref())
     {:ok, group} = Routing.put_group(router, gid: "ops")
@@ -1051,9 +929,7 @@ defmodule JasminEx.MtSubmitPipelineTest do
         uid: "u1",
         username: "alice",
         secret: "s3cret",
-        group: group,
-        balance_minor: Keyword.get(opts, :balance_minor, 500),
-        submit_quota: Keyword.get(opts, :submit_quota, 3)
+        group: group
       )
 
     {:ok, connector} = ConnectorRef.new("smpp-t")
@@ -1074,23 +950,21 @@ defmodule JasminEx.MtSubmitPipelineTest do
         kind: :static,
         order: 10,
         connector: connector,
-        filters: filters,
-        rate_minor: 100,
-        precharge_percent: 10
+        filters: filters
       )
 
     {router, FakeQueue.start(Keyword.get(opts, :queue_reply, :ok))}
   end
 
-  defp opts(router, queue, bill_id) do
-    %{router: router, queue: {FakeQueue, queue}, id_fun: fn -> bill_id end}
+  defp opts(router, queue, message_id) do
+    %{router: router, queue: {FakeQueue, queue}, id_fun: fn -> message_id end}
   end
 
-  defp dlr_opts(router, queue, bill_id, store, log, dlr) do
+  defp dlr_opts(router, queue, message_id, store, log, dlr) do
     %{
       router: router,
       queue: {LoggingQueue, {queue, log}},
-      id_fun: fn -> bill_id end,
+      id_fun: fn -> message_id end,
       dlr_request: dlr,
       dlr_store: store,
       dlr_config: DlrConfig.new(enabled: true),

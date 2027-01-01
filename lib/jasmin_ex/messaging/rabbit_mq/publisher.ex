@@ -17,9 +17,6 @@ defmodule JasminEx.Messaging.RabbitMQ.Publisher do
       when is_binary(connector_id) and is_binary(payload),
       do: GenServer.call(server, {:publish_retry, connector_id, payload})
 
-  def reservation_action({:ambiguous, _reason}), do: :leave_open
-  def reservation_action({:error, :non_ok}), do: :settle_non_ok
-
   @impl true
   def init(opts) do
     {:ok,

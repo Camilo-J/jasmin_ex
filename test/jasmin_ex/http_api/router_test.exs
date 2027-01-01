@@ -5,8 +5,6 @@ defmodule JasminEx.HttpApi.RouterTest do
 
   @moduletag :tmp_dir
 
-  alias JasminEx.Billing.Admission
-  alias JasminEx.Billing.Bill
   alias JasminEx.Dlr.Config, as: DlrConfig
   alias JasminEx.HttpApi.Metrics
   alias JasminEx.HttpApi.Router
@@ -130,27 +128,6 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert_no_submit(env)
     end
 
-    test "rate and balance auth failure is 401 and leaves billing unchanged", %{tmp_dir: tmp_dir} do
-      env = start_http(tmp_dir)
-      {:ok, _} = Routing.admit(env.router, admission())
-      before = billing_view(Routing.snapshot(env.router))
-
-      bad_rate =
-        request(env, :post, "/rate", %{
-          "username" => "alice",
-          "password" => "wrong",
-          "to" => "21200000",
-          "from" => "1616"
-        })
-
-      missing_balance = request(env, :post, "/balance", %{"username" => "alice"})
-
-      assert_error(bad_rate, 401, :invalid_credentials)
-      assert_error(missing_balance, 401, :invalid_credentials)
-      assert billing_view(Routing.snapshot(env.router)) == before
-      assert FakeQueue.envelopes(env.queue) == []
-    end
-
     test "validation errors are 400 and skip later stages", %{tmp_dir: tmp_dir} do
       env = start_http(tmp_dir)
 
@@ -166,25 +143,13 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert_no_submit(env)
     end
 
-    test "no route is 404 and does not bill or dispatch", %{tmp_dir: tmp_dir} do
+    test "no route is 404 and does not dispatch", %{tmp_dir: tmp_dir} do
       env = start_http(tmp_dir)
 
       conn = request(env, :post, "/send", Map.put(send_fields(), "to", "999"))
 
       assert_error(conn, 404, :no_route)
       assert_no_submit(env)
-    end
-
-    test "billing failures are 402 and do not dispatch", %{tmp_dir: tmp_dir} do
-      env = start_http(tmp_dir, balance_minor: 50)
-      conn = request(env, :post, "/send", send_fields())
-      assert_error(conn, 402, :insufficient_balance)
-      assert FakeQueue.envelopes(env.queue) == []
-
-      quota = start_http(tmp_dir, file: "routing-q.json", submit_quota: 0)
-      quota_conn = request(quota, :post, "/send", send_fields())
-      assert_error(quota_conn, 402, :insufficient_quota)
-      assert FakeQueue.envelopes(quota.queue) == []
     end
 
     test "unsupported media type is 415", %{tmp_dir: tmp_dir} do
@@ -210,14 +175,13 @@ defmodule JasminEx.HttpApi.RouterTest do
       conn = request(env, :post, "/send", send_fields())
 
       assert_error(conn, 503, :missing_publisher)
-      assert Routing.snapshot(env.router).reservations == %{}
     end
 
-    test "unrepresentable text is 400 invalid_content with no billing, DLR, or enqueue", %{
+    test "unrepresentable text is 400 invalid_content with no DLR or enqueue", %{
       tmp_dir: tmp_dir
     } do
       env = start_http(tmp_dir, dlr: :enabled)
-      before = billing_view(Routing.snapshot(env.router))
+      before = Routing.snapshot(env.router)
 
       conn =
         request(
@@ -234,7 +198,7 @@ defmodule JasminEx.HttpApi.RouterTest do
 
       assert_error(conn, 400, :invalid_content)
       assert_no_submit(env)
-      assert billing_view(Routing.snapshot(env.router)) == before
+      assert Routing.snapshot(env.router) == before
       assert dlr_empty?(env)
     end
 
@@ -296,7 +260,7 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert length(envelopes) == 2
 
       assert Enum.all?(envelopes, fn env ->
-               env.submit_sm.registered_delivery == 1 and env.segment.bill_id == gateway_id
+               env.submit_sm.registered_delivery == 1 and env.segment.message_id == gateway_id
              end)
 
       assert {:ok, record} =
@@ -339,6 +303,34 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert conn.resp_body == "mid-recording\n"
       assert_receive {:pipeline_submit, _input, %{concat: :sar, max_segments: 2}}
       assert FakeQueue.envelopes(env.queue) == []
+    end
+  end
+
+  describe "routing isolation" do
+    test "accepting single and multipart messages never writes routing state", %{
+      tmp_dir: tmp_dir
+    } do
+      env = start_http(tmp_dir)
+      ids = fn -> "mid-#{System.unique_integer([:positive])}" end
+      env = put_in(env.opts[:id_fun], ids)
+      path = Path.join(tmp_dir, "routing.json")
+      before = {Routing.snapshot(env.router), File.read!(path), File.stat!(path).inode}
+
+      assert request(env, :post, "/send", send_fields()).status == 200
+
+      long = Map.put(send_fields(), "content", String.duplicate("a", 300))
+      assert request(env, :post, "/send", long).status == 200
+
+      assert length(FakeQueue.envelopes(env.queue)) == 3
+      assert {Routing.snapshot(env.router), File.read!(path), File.stat!(path).inode} == before
+    end
+
+    test "POST /rate and POST /balance no longer exist", %{tmp_dir: tmp_dir} do
+      env = start_http(tmp_dir)
+      credentials = Map.take(send_fields(), ["username", "password"])
+
+      assert_error(request(env, :post, "/rate", send_fields()), 405, "method_not_allowed")
+      assert_error(request(env, :post, "/balance", credentials), 405, "method_not_allowed")
     end
   end
 
@@ -448,24 +440,7 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert envelope.submit_sm.short_message == <<0x00, 0x48, 0x00, 0x69>>
     end
 
-    test "POST /rate Filter.Content matches original text, not UCS2 wire bytes", %{
-      tmp_dir: tmp_dir
-    } do
-      env = start_http(tmp_dir, content_body: "Hi")
-      before = billing_view(Routing.snapshot(env.router))
-
-      # Filter.Content body "Hi" would not match UCS2BE wire <<0x00, 0x48, 0x00, 0x69>>.
-      conn = request(env, :post, "/rate", coding8_hi_fields())
-
-      assert conn.status == 200
-      assert conn.resp_body == "100\n"
-      assert billing_view(Routing.snapshot(env.router)) == before
-      assert_no_submit(env)
-    end
-
-    test "POST /rate Filter.Content matches hex-decoded bytes, not UCS2 text", %{
-      tmp_dir: tmp_dir
-    } do
+    test "Filter.Content matches hex-decoded bytes, not UCS2 text", %{tmp_dir: tmp_dir} do
       hex = hex_fields("00480069", "8")
 
       matched =
@@ -475,65 +450,18 @@ defmodule JasminEx.HttpApi.RouterTest do
         )
 
       missed = start_http(tmp_dir, file: "routing-hex-filter-miss.json", content_body: "Hi")
-      before = billing_view(Routing.snapshot(matched.router))
 
-      conn = request(matched, :post, "/rate", hex)
-
-      assert conn.status == 200
-      assert conn.resp_body == "100\n"
-      assert_error(request(missed, :post, "/rate", hex), 404, :no_route)
-      assert billing_view(Routing.snapshot(matched.router)) == before
-      assert_no_submit(matched)
+      assert request(matched, :post, "/send", hex).status == 200
+      assert [_envelope] = FakeQueue.envelopes(matched.queue)
+      assert_error(request(missed, :post, "/send", hex), 404, :no_route)
       assert_no_submit(missed)
     end
 
-    test "POST /rate validates encoding without billing or enqueue", %{tmp_dir: tmp_dir} do
-      env = start_http(tmp_dir)
-      {:ok, _} = Routing.admit(env.router, admission())
-      before = billing_view(Routing.snapshot(env.router))
-
-      ok =
-        request(env, :post, "/rate", %{
-          "username" => "alice",
-          "password" => "s3cret",
-          "to" => "21200000",
-          "from" => "1616",
-          "content" => "Hi",
-          "coding" => "8"
-        })
-
-      ascii =
-        request(env, :post, "/rate", %{
-          "username" => "alice",
-          "password" => "s3cret",
-          "to" => "21200000",
-          "from" => "1616",
-          "content" => "é",
-          "coding" => "1"
-        })
-
-      long =
-        request(env, :post, "/rate", %{
-          "username" => "alice",
-          "password" => "s3cret",
-          "to" => "21200000",
-          "from" => "1616",
-          "content" => String.duplicate("a", 255)
-        })
-
-      assert ok.status == 200
-      assert ok.resp_body == "100\n"
-      assert_error(ascii, 400, :invalid_content)
-      assert_error(long, 400, :message_too_long)
-      assert billing_view(Routing.snapshot(env.router)) == before
-      assert FakeQueue.envelopes(env.queue) == []
-    end
-
-    test "invalid HTTP coding is 400 on /send and /rate with no side effects", %{
+    test "invalid HTTP coding is 400 with no side effects", %{
       tmp_dir: tmp_dir
     } do
       env = start_http(tmp_dir, dlr: :enabled)
-      before = billing_view(Routing.snapshot(env.router))
+      before = Routing.snapshot(env.router)
 
       send =
         request(
@@ -547,59 +475,10 @@ defmodule JasminEx.HttpApi.RouterTest do
           })
         )
 
-      rate_plain =
-        request(env, :post, "/rate", %{
-          "username" => "alice",
-          "password" => "s3cret",
-          "to" => "21200000",
-          "coding" => "99"
-        })
-
-      rate_content =
-        request(env, :post, "/rate", Map.merge(send_fields(), %{"coding" => "99"}))
-
       assert_error(send, 400, :invalid_coding)
-      assert_error(rate_plain, 400, :invalid_coding)
-      assert_error(rate_content, 400, :invalid_coding)
-      assert billing_view(Routing.snapshot(env.router)) == before
+      assert Routing.snapshot(env.router) == before
       assert dlr_empty?(env)
       assert_no_submit(env)
-    end
-
-    test "POST /rate with content or hex quotes without from and does not submit", %{
-      tmp_dir: tmp_dir
-    } do
-      env = start_http(tmp_dir)
-      {:ok, _} = Routing.admit(env.router, admission())
-      before = billing_view(Routing.snapshot(env.router))
-
-      content =
-        request(env, :post, "/rate", %{
-          "username" => "alice",
-          "password" => "s3cret",
-          "to" => "21200000",
-          "content" => "Hi",
-          "coding" => "8"
-        })
-
-      hex =
-        request(env, :post, "/rate", %{
-          "username" => "alice",
-          "password" => "s3cret",
-          "to" => "21200000",
-          "hex-content" => "00480069",
-          "coding" => "8"
-        })
-
-      send_missing_from = request(env, :post, "/send", Map.delete(send_fields(), "from"))
-
-      assert content.status == 200
-      assert content.resp_body == "100\n"
-      assert hex.status == 200
-      assert hex.resp_body == "100\n"
-      assert_error(send_missing_from, 400, :missing_from)
-      assert billing_view(Routing.snapshot(env.router)) == before
-      assert FakeQueue.envelopes(env.queue) == []
     end
   end
 
@@ -613,7 +492,7 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert_no_submit(env)
     end
 
-    test "per-request dlr-expiry is unknown 400 with no billing or enqueue", %{tmp_dir: tmp_dir} do
+    test "per-request dlr-expiry is unknown 400 with no enqueue", %{tmp_dir: tmp_dir} do
       env = start_http(tmp_dir, dlr: :enabled)
 
       conn =
@@ -623,7 +502,7 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert_no_submit(env)
     end
 
-    test "invalid DLR fields are 400 with no billing or enqueue", %{tmp_dir: tmp_dir} do
+    test "invalid DLR fields are 400 with no enqueue", %{tmp_dir: tmp_dir} do
       env = start_http(tmp_dir, dlr: :enabled)
 
       level = request(env, :post, "/send", Map.put(send_fields(), "dlr-level", "4"))
@@ -641,7 +520,7 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert_no_submit(env)
     end
 
-    test "dlr_forbidden is HTTP 400 with no billing, map, or enqueue", %{tmp_dir: tmp_dir} do
+    test "dlr_forbidden is HTTP 400 with no map or enqueue", %{tmp_dir: tmp_dir} do
       env = start_http(tmp_dir, dlr: :enabled)
       {:ok, _} = Routing.set_dlr_level(env.router, "u1", false)
       {:ok, _} = Routing.set_http_set_dlr_method(env.router, "u1", false)
@@ -722,29 +601,6 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert [%{gateway_id: "mid-http-1"}] = FakeQueue.envelopes(env.queue)
     end
 
-    test "POST /rate and /balance are read-only", %{tmp_dir: tmp_dir} do
-      env = start_http(tmp_dir)
-      {:ok, _} = Routing.admit(env.router, admission())
-      before = billing_view(Routing.snapshot(env.router))
-
-      rate =
-        request(env, :post, "/rate", %{
-          "username" => "alice",
-          "password" => "s3cret",
-          "to" => "21200000",
-          "from" => "1616"
-        })
-
-      balance = request(env, :post, "/balance", %{"username" => "alice", "password" => "s3cret"})
-
-      assert rate.status == 200
-      assert rate.resp_body == "100\n"
-      assert balance.status == 200
-      assert balance.resp_body == "400\n"
-      assert billing_view(Routing.snapshot(env.router)) == before
-      assert FakeQueue.envelopes(env.queue) == []
-    end
-
     test "GET /ping returns text/plain liveness", %{tmp_dir: tmp_dir} do
       env = start_http(tmp_dir)
 
@@ -817,9 +673,7 @@ defmodule JasminEx.HttpApi.RouterTest do
       env =
         start_http(tmp_dir,
           concat_reference: store,
-          concat_reference_clock: clock,
-          balance_minor: 5_000,
-          submit_quota: 20
+          concat_reference_clock: clock
         )
 
       long_fields = Map.put(send_fields(), "content", String.duplicate("a", 255))
@@ -837,37 +691,6 @@ defmodule JasminEx.HttpApi.RouterTest do
       assert_error(unavailable_conn, 503, :concat_reference_unavailable)
       assert_no_submit(unavailable_env)
     end
-
-    test "pre-dispatch balance rejection releases the multipart reference lease", %{
-      tmp_dir: tmp_dir
-    } do
-      {:ok, mem} = ConcatReferenceMemory.start_link(name: nil)
-      store = ConcatReferenceMemory.store(mem)
-      clock = fn -> 1_000_000 end
-
-      env =
-        start_http(tmp_dir,
-          concat_reference: store,
-          concat_reference_clock: clock,
-          balance_minor: 50,
-          submit_quota: 500
-        )
-
-      long_fields = Map.put(send_fields(), "content", String.duplicate("a", 255))
-
-      for i <- 1..260 do
-        conn =
-          conn(:post, "/send", URI.encode_query(long_fields))
-          |> put_req_header("content-type", "application/x-www-form-urlencoded")
-          |> Router.call(Map.put(env.opts, :id_fun, fn -> "mid-rej-#{i}" end))
-
-        assert_error(conn, 503, :non_ok)
-      end
-
-      # All 255 references remain available for a real allocation
-      assert {:ok, _lease} =
-               ConcatReference.allocate(store, "21200000", ttl_ms: 3_600_000, clock: clock)
-    end
   end
 
   defp start_http(tmp_dir, opts \\ []) do
@@ -882,9 +705,7 @@ defmodule JasminEx.HttpApi.RouterTest do
         uid: "u1",
         username: "alice",
         secret: "s3cret",
-        group: group,
-        balance_minor: Keyword.get(opts, :balance_minor, 500),
-        submit_quota: Keyword.get(opts, :submit_quota, 3)
+        group: group
       )
 
     {:ok, connector} = ConnectorRef.new("smpp-t")
@@ -905,9 +726,7 @@ defmodule JasminEx.HttpApi.RouterTest do
         kind: :static,
         order: 10,
         connector: connector,
-        filters: filters,
-        rate_minor: 100,
-        precharge_percent: 10
+        filters: filters
       )
 
     queue =
@@ -1013,7 +832,6 @@ defmodule JasminEx.HttpApi.RouterTest do
 
   defp assert_no_submit(env) do
     if env.queue, do: assert(FakeQueue.envelopes(env.queue) == [])
-    assert Routing.snapshot(env.router).reservations == %{}
   end
 
   defp supervisor_plug_opts(supervisor_opts) do
@@ -1035,28 +853,5 @@ defmodule JasminEx.HttpApi.RouterTest do
     refute conn.resp_body =~ "s3cret"
     inspected = inspect(conn.resp_body)
     refute inspected =~ "s3cret"
-  end
-
-  defp admission do
-    {:ok, bill} =
-      Bill.new(
-        bill_id: "bill-1",
-        uid: "u1",
-        route_order: 10,
-        rate_minor: 100,
-        precharge_percent: 10
-      )
-
-    {:ok, admission} = Admission.new(bill: bill, ttl_ms: 1_000)
-    admission
-  end
-
-  defp billing_view(state) do
-    %{
-      revision: state.revision,
-      reservations: state.reservations,
-      balances: Map.new(state.users, fn {uid, user} -> {uid, user.balance_minor} end),
-      quotas: Map.new(state.users, fn {uid, user} -> {uid, user.submit_quota} end)
-    }
   end
 end

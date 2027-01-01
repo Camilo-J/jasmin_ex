@@ -4,7 +4,8 @@ defmodule JasminEx.Messaging.Envelope do
 
   Encode writes integer version 2 when segment metadata is absent and omits
   the `segment` field, keeping those bytes identical to the previous v2 wire.
-  Present, valid segment metadata encodes as version 3. Wire `submit_sm` uses
+  Present, valid segment metadata encodes as version 4. Version 3 carried billing
+  data and is no longer supported. Wire `submit_sm` uses
   `short_message_base64` and, when non-empty, `optional_parameters_base64`
   (standard padded canonical Base64). In-memory `submit_sm.short_message`
   stays a binary; `submit_sm.optional_parameters` is present only for
@@ -14,14 +15,14 @@ defmodule JasminEx.Messaging.Envelope do
   original text bytes and is never Base64-decoded or transcoded. Envelope
   transport does not validate SAR, UDHI, or other PDU semantics.
 
-  Segment `bill_id` is the parent Router/HTTP identity. `gateway_id` is the
+  Segment `message_id` is the parent HTTP message identity. `gateway_id` is the
   child journal key; callers must allocate a unique child id. Retry increments
   `attempt` only and never treats a segment index as an attempt.
   """
 
   @v1 1
   @v2 2
-  @v3 3
+  @v4 4
   @fields [
     :gateway_id,
     :connector_id,
@@ -31,13 +32,7 @@ defmodule JasminEx.Messaging.Envelope do
     :expires_at,
     :submit_sm
   ]
-  @segment_fields [
-    :bill_id,
-    :index,
-    :count,
-    :fingerprint_version,
-    :fingerprint_digest_base64
-  ]
+  @segment_fields [:message_id, :index, :count]
   @segment_names Enum.map(@segment_fields, &Atom.to_string/1)
   @known_keys @fields ++ [:segment]
   @enforce_keys @fields
@@ -97,7 +92,7 @@ defmodule JasminEx.Messaging.Envelope do
     _error -> {:error, :invalid_json}
   end
 
-  defp validate_version(%{"version" => version}) when version in [@v1, @v2, @v3], do: :ok
+  defp validate_version(%{"version" => version}) when version in [@v1, @v2, @v4], do: :ok
   defp validate_version(%{"version" => _version}), do: {:error, :unsupported_version}
   defp validate_version(_attributes), do: {:error, :invalid_envelope}
 
@@ -105,20 +100,20 @@ defmodule JasminEx.Messaging.Envelope do
     if Map.has_key?(attributes, "segment"), do: :error, else: :ok
   end
 
-  defp reject_legacy_segment(%{"version" => @v3, "segment" => segment}) when is_map(segment),
+  defp reject_legacy_segment(%{"version" => @v4, "segment" => segment}) when is_map(segment),
     do: :ok
 
   defp reject_legacy_segment(_attributes), do: :error
 
   defp materialize_submit_sm(%{"version" => version, "submit_sm" => submit} = attributes)
-       when version in [@v2, @v3] and is_map(submit) do
+       when version in [@v2, @v4] and is_map(submit) do
     with :ok <- reject_v2_raw_fields(submit),
          {:ok, submit} <- decode_v2_binary_fields(submit) do
       {:ok, Map.put(attributes, "submit_sm", submit)}
     end
   end
 
-  defp materialize_submit_sm(%{"version" => version}) when version in [@v2, @v3],
+  defp materialize_submit_sm(%{"version" => version}) when version in [@v2, @v4],
     do: {:error, :invalid_envelope}
 
   defp materialize_submit_sm(attributes), do: {:ok, attributes}
@@ -199,21 +194,12 @@ defmodule JasminEx.Messaging.Envelope do
 
   defp normalize_segment(segment, gateway_id) when is_map(segment) and is_binary(gateway_id) do
     with :ok <- reject_unknown_segment_keys(segment),
-         {:ok, bill_id} <- nonempty_binary(segment_value(segment, :bill_id)),
-         true <- bill_id != gateway_id,
+         {:ok, message_id} <- nonempty_binary(segment_value(segment, :message_id)),
+         true <- message_id != gateway_id,
          {:ok, index} <- segment_index(segment_value(segment, :index)),
          {:ok, count} <- segment_index(segment_value(segment, :count)),
-         true <- index <= count,
-         {:ok, 1} <- fingerprint_version(segment_value(segment, :fingerprint_version)),
-         {:ok, digest} <- fingerprint_digest(segment_value(segment, :fingerprint_digest_base64)) do
-      {:ok,
-       %{
-         bill_id: bill_id,
-         index: index,
-         count: count,
-         fingerprint_version: 1,
-         fingerprint_digest_base64: digest
-       }}
+         true <- index <= count do
+      {:ok, %{message_id: message_id, index: index, count: count}}
     else
       _ -> :error
     end
@@ -250,18 +236,6 @@ defmodule JasminEx.Messaging.Envelope do
 
   defp segment_index(_value), do: :error
 
-  defp fingerprint_version(1), do: {:ok, 1}
-  defp fingerprint_version(_value), do: :error
-
-  defp fingerprint_digest(encoded) when is_binary(encoded) do
-    case canonical_base64(encoded) do
-      {:ok, bytes} when byte_size(bytes) == 32 -> {:ok, encoded}
-      _ -> :error
-    end
-  end
-
-  defp fingerprint_digest(_encoded), do: :error
-
   defp drop_nil_segment(%{segment: nil} = attributes), do: Map.delete(attributes, :segment)
   defp drop_nil_segment(attributes), do: attributes
 
@@ -282,7 +256,7 @@ defmodule JasminEx.Messaging.Envelope do
           envelope
           |> Map.from_struct()
           |> Map.put(:segment, segment)
-          |> Map.put(:version, @v3)
+          |> Map.put(:version, @v4)
           |> stringify_envelope()
           |> :json.encode()
           |> IO.iodata_to_binary()

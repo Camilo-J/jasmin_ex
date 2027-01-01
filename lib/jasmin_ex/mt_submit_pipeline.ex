@@ -3,8 +3,8 @@ defmodule JasminEx.MtSubmitPipeline do
 
   alias JasminEx.MtSubmitPipeline.Production
 
-  @order [:validate, :intercept, :route, :qos, :bill, :dispatch]
-  @optional [:intercept, :qos]
+  @order [:validate, :intercept, :route, :qos, :bill, :prepare, :dispatch]
+  @optional [:intercept, :qos, :bill]
 
   def submit(input, opts) when is_map(opts) do
     run(input, Production.stages(opts))

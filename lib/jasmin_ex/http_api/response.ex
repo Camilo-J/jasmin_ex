@@ -22,8 +22,6 @@ defmodule JasminEx.HttpApi.Response do
     invalid_credentials: 401,
     user_disabled: 401,
     group_disabled: 401,
-    insufficient_balance: 402,
-    insufficient_quota: 402,
     no_route: 404,
     unsupported_media_type: 415,
     concat_reference_exhausted: 429,
@@ -35,8 +33,6 @@ defmodule JasminEx.HttpApi.Response do
   }
 
   def ok(body) when is_binary(body), do: {200, trailing_newline(body)}
-  def ok(amount) when is_integer(amount), do: {200, "#{amount}\n"}
-  def ok(:unlimited), do: {200, "unlimited\n"}
 
   def error(reason) when is_atom(reason) do
     case Map.fetch(@statuses, reason) do
@@ -48,7 +44,7 @@ defmodule JasminEx.HttpApi.Response do
   def from({:ok, value}), do: ok(value)
   def from({:error, {:validate, reason}}), do: error(reason)
   def from({:error, {:route, reason}}), do: error(reason)
-  def from({:error, {:bill, reason}}), do: error(reason)
+  def from({:error, {:prepare, reason}}), do: error(reason)
   def from({:error, {:dispatch, _reason}}), do: error(:non_ok)
   def from({:error, reason}) when is_atom(reason), do: error(reason)
   def from(_other), do: error(:internal)

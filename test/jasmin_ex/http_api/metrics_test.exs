@@ -24,12 +24,12 @@ defmodule JasminEx.HttpApi.MetricsTest do
   test "a different endpoint stays on the same fixed dimensions" do
     {:ok, metrics} = Metrics.start_link()
     assert :ok = Metrics.record(metrics, :ping, 200)
-    assert :ok = Metrics.record(metrics, :rate, 402)
+    assert :ok = Metrics.record(metrics, :ping, 404)
 
     scrape = Metrics.scrape(metrics)
 
     assert scrape =~ ~s(jasmin_http_requests_total{endpoint="ping",status="200"})
-    assert scrape =~ ~s(jasmin_http_requests_total{endpoint="rate",status="402"})
+    assert scrape =~ ~s(jasmin_http_requests_total{endpoint="ping",status="404"})
     refute scrape =~ "to="
     refute scrape =~ "password"
     assert_fixed_labels(scrape)

@@ -136,6 +136,12 @@ message. Consumers that retry or quarantine also produce v2.
 - [ ] Work and quarantine queues are not assumed to dead-letter rejected v2.
 - [ ] Rollback drains v2 instead of downgrading bytes to version-1 strings.
 
+#### Multipart envelopes
+
+Multipart children are written as version 4 with a `segment` map of
+`message_id`, `index`, and `count`. Version 3 carried billing data and is
+rejected with `:unsupported_version`, so drain version 3 work before upgrading.
+
 ### Rollback
 
 1. Disable publish and consume (`enabled: false`).
@@ -157,9 +163,8 @@ validation and forbid any fitness claim.
 
 ## HTTP send encoding
 
-`POST /send` and `POST /rate` encode or validate the short message **before** routing,
-billing, DLR registration, or queue publish. Invalid payloads never
-reserve balance, decrement quota, register a DLR, or enqueue.
+`POST /send` encodes or validates the short message **before** routing, DLR
+registration, or queue publish. Invalid payloads never register a DLR or enqueue.
 
 Supported HTTP `coding` values are `0`, `1`, `2`, `3`, and `8`:
 
@@ -192,3 +197,17 @@ Typed HTTP 400 bodies keep the existing `error:<reason>\n` contract:
 | `invalid_coding` | `coding` is not 0, 1, 2, 3, or 8 |
 | `invalid_content` | Text cannot be represented, or hex bytes fail the coding's structure |
 | `message_too_long` | Encoded wire octets exceed 254 |
+
+## Billing
+
+The gateway does not charge for messages: there are no balances, rates, or
+quotas, and accepting a message does not write routing state.
+
+The previous billing implementation is preserved in git under the tag
+`archive/billing-v1` (`git show archive/billing-v1:lib/jasmin_ex/billing/bill.ex`).
+Use it as a reference rather than restoring it as is: it rewrote the full
+routing snapshot for every message and never pruned settled records.
+
+To add billing again, provide the optional `:bill` stage of
+`JasminEx.MtSubmitPipeline`. It runs after routing and before the message is
+prepared and queued, and returning `{:error, reason}` stops the submission.

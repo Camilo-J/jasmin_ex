@@ -6,11 +6,11 @@ just like `DeliverSM`. The queue envelope transports those bytes as v2
 through retries and quarantine. Empty optional bytes and default `esm_class` `0`
 keep ordinary SubmitSM and envelope v2 wire output unchanged. HTTP remains
 single-message: this does not split messages or activate HTTP multipart
-submission, planner integration, billing, or delivery-receipt aggregation.
+submission, planner integration, or delivery-receipt aggregation.
 
 Envelopes without segment metadata still encode as version 2 with identical
 bytes; the `segment` field is omitted. Present, valid segment metadata encodes
-as version 3 so older readers fail closed instead of dropping the billing bind.
+as version 4 so older readers fail closed instead of dropping the parent message.
 
 ## Encode SAR parameters
 
@@ -43,18 +43,16 @@ not validate UDHI or SAR coexistence. `struct(SubmitSM, envelope.submit_sm)`
 remains the encode boundary. Worker and queue retries go through
 `Envelope.retry/1`, which increments `attempt` only.
 
-Optional in-memory `segment` is a plain map, not a fingerprint struct:
+Optional in-memory `segment` is a plain map:
 
 | Field | Rule |
 |-------|------|
-| `bill_id` | Nonempty parent Router/HTTP id, distinct from child `gateway_id` |
+| `message_id` | Nonempty parent HTTP message id, distinct from child `gateway_id` |
 | `index`, `count` | Integers 1–255, `index <= count` |
-| `fingerprint_version` | Integer `1` |
-| `fingerprint_digest_base64` | Canonical padded Base64 of exactly 32 bytes |
 
 Callers allocate the unique child `gateway_id`; this transport does not.
 Version 1/2 payloads that include `segment` (including null) are invalid.
-Version 3 requires a complete segment map and the same v2 binary `submit_sm`
+Version 4 requires a complete segment map and the same v2 binary `submit_sm`
 fields. Retry never treats `segment.index` as `attempt`.
 
 ## Decode and validation boundaries

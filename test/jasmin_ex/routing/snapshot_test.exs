@@ -50,7 +50,7 @@ defmodule JasminEx.Routing.SnapshotTest do
 
     File.write!(
       config.snapshot_path,
-      ~s({"version":2,"revision":0,"groups":[],"users":[],"routes":[]})
+      ~s({"version":7,"revision":0,"groups":[],"users":[]})
     )
 
     assert {:error, {:restore_failed, :invalid_state}} = Snapshot.restore(config)
@@ -122,6 +122,49 @@ defmodule JasminEx.Routing.SnapshotTest do
 
     assert {:error, {:restore_failed, :invalid_state}} =
              Snapshot.restore(write_json(tmp_dir, "v6-legacy", Map.put(legacy(2), "version", 6)))
+  end
+
+  test "v6 snapshots with billing data restore identities and routes without it", %{
+    tmp_dir: tmp_dir
+  } do
+    user =
+      Map.merge(hd(legacy(3)["users"]), %{
+        "balance_minor" => 500,
+        "submit_quota" => 3,
+        "set_dlr_level" => false,
+        "http_set_dlr_method" => true
+      })
+
+    route = %{
+      "kind" => "static",
+      "order" => 10,
+      "connector" => %{"type" => "smpp_client", "id" => "smpp-t"},
+      "filters" => [],
+      "rate_minor" => 100,
+      "precharge_percent" => 10
+    }
+
+    v6 =
+      Map.merge(legacy(3), %{
+        "version" => 6,
+        "users" => [user],
+        "routes" => [route],
+        "reservations" => [%{"bill_id" => "bill-1"}],
+        "tombstones" => [%{"bill_id" => "bill-2"}],
+        "segment_dispatches" => []
+      })
+
+    config = write_json(tmp_dir, "v6-billing", v6)
+    assert {:ok, state} = Snapshot.restore(config)
+    assert %User{uid: "u1", set_dlr_level: false} = state.users["u1"]
+    assert %Route{order: 10} = state.routes.routes[10]
+
+    assert :ok = Snapshot.write(state, config)
+    written = config.snapshot_path |> File.read!() |> :json.decode()
+
+    assert Enum.sort(Map.keys(written)) == ["groups", "revision", "routes", "users", "version"]
+    refute File.read!(config.snapshot_path) =~ ~r/balance|quota|rate|precharge|bill/
+    assert Snapshot.restore(config) == {:ok, state}
   end
 
   test "v4 writes DLR permission flags; v1-v3 default true; false round-trips", %{

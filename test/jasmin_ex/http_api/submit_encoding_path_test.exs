@@ -93,14 +93,13 @@ defmodule JasminEx.HttpApi.SubmitEncodingPathTest do
     too_long = request(over, send_fields(%{"content" => String.duplicate("a", 255)}))
     assert too_long.status == 200
     assert [%{segment: %{count: 2}}, %{segment: %{count: 2}}] = FakeQueue.envelopes(over.queue)
-    assert Routing.snapshot(over.router).reservations["mid-path"]
   end
 
-  test "invalid text, hex syntax, and hex structure never bill, DLR, or enqueue", %{
+  test "invalid text, hex syntax, and hex structure never register a DLR or enqueue", %{
     tmp_dir: tmp_dir
   } do
     env = start_http(tmp_dir, dlr: :enabled)
-    before = billing_view(Routing.snapshot(env.router))
+    before = Routing.snapshot(env.router)
     dlr_fields = %{"dlr" => "yes", "dlr-url" => "http://example.com/dlr"}
 
     ascii = request(env, send_fields(Map.merge(%{"content" => "é", "coding" => "1"}, dlr_fields)))
@@ -115,8 +114,7 @@ defmodule JasminEx.HttpApi.SubmitEncodingPathTest do
     assert hex.status == 400 and hex.resp_body == "error:malformed_hex\n"
     assert structure.status == 400 and structure.resp_body == "error:invalid_content\n"
     assert FakeQueue.envelopes(env.queue) == []
-    assert billing_view(Routing.snapshot(env.router)) == before
-    assert Routing.snapshot(env.router).reservations == %{}
+    assert Routing.snapshot(env.router) == before
     assert dlr_store_empty?(env)
   end
 
@@ -417,9 +415,7 @@ defmodule JasminEx.HttpApi.SubmitEncodingPathTest do
         uid: "u1",
         username: "alice",
         secret: "s3cret",
-        group: group,
-        balance_minor: 500,
-        submit_quota: 8
+        group: group
       )
 
     {:ok, connector} = ConnectorRef.new("smpp-t")
@@ -430,9 +426,7 @@ defmodule JasminEx.HttpApi.SubmitEncodingPathTest do
         kind: :static,
         order: 10,
         connector: connector,
-        filters: [dest],
-        rate_minor: 100,
-        precharge_percent: 10
+        filters: [dest]
       )
 
     queue = FakeQueue.start(:ok)
@@ -509,13 +503,5 @@ defmodule JasminEx.HttpApi.SubmitEncodingPathTest do
       %{dlr_store: {HttpDlrStore, table}} -> :ets.info(table, :size) == 0
       _missing -> false
     end
-  end
-
-  defp billing_view(state) do
-    %{
-      reservations: state.reservations,
-      balances: Map.new(state.users, fn {uid, user} -> {uid, user.balance_minor} end),
-      quotas: Map.new(state.users, fn {uid, user} -> {uid, user.submit_quota} end)
-    }
   end
 end

@@ -344,18 +344,16 @@ defmodule JasminEx.Messaging.RabbitMQ.WorkQueueTest do
            }
   end
 
-  test "retry and quarantine preserve version 3 segment metadata" do
+  test "retry and quarantine preserve version 4 segment metadata" do
     message = <<5, 0, 3, 42, 2, 1, 255>>
 
     {:ok, optional} =
       Tlv.encode(sar_msg_ref_num: 42, sar_total_segments: 2, sar_segment_seqnum: 1)
 
     segment = %{
-      bill_id: "bill-parent",
+      message_id: "message-parent",
       index: 1,
-      count: 2,
-      fingerprint_version: 1,
-      fingerprint_digest_base64: Base.encode64(:binary.copy(<<1>>, 32))
+      count: 2
     }
 
     {:ok, envelope} =
@@ -380,8 +378,8 @@ defmodule JasminEx.Messaging.RabbitMQ.WorkQueueTest do
     assert :ok = WorkQueue.enqueue(queue, envelope)
     assert [{:publish, "alpha", payload}] = events(agent)
     wire = :json.decode(payload)
-    assert wire["version"] === 3
-    assert wire["segment"]["bill_id"] == "bill-parent"
+    assert wire["version"] === 4
+    assert wire["segment"]["message_id"] == "message-parent"
     assert wire["gateway_id"] == "gw-child"
     refute Map.has_key?(wire["submit_sm"], "short_message")
     assert {:ok, decoded} = Envelope.decode(payload)
@@ -409,13 +407,13 @@ defmodule JasminEx.Messaging.RabbitMQ.WorkQueueTest do
     assert retried.submit_sm.esm_class == 0x40
     assert retried.submit_sm.optional_parameters === optional
     assert retried.submit_sm.short_message === message
-    assert :json.decode(retry_payload)["version"] === 3
+    assert :json.decode(retry_payload)["version"] === 4
 
     assert {:ok, quarantined} = Envelope.decode(quarantine_payload)
     assert quarantined.segment == segment
     assert quarantined.attempt == 1
     assert quarantined.gateway_id == "gw-child"
-    assert :json.decode(quarantine_payload)["version"] === 3
+    assert :json.decode(quarantine_payload)["version"] === 4
 
     assert :json.decode(quarantine_payload)["evidence"] == %{
              "reason" => "bind_lost",

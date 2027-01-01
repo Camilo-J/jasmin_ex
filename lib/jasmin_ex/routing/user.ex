@@ -10,8 +10,6 @@ defmodule JasminEx.Routing.User do
   @enforce_keys [:uid, :gid, :username, :credential, :enabled]
   defstruct @enforce_keys ++
               [
-                balance_minor: nil,
-                submit_quota: nil,
                 set_dlr_level: true,
                 http_set_dlr_method: true
               ]
@@ -22,13 +20,9 @@ defmodule JasminEx.Routing.User do
           username: String.t(),
           credential: Credential.t(),
           enabled: boolean(),
-          balance_minor: non_neg_integer() | nil,
-          submit_quota: non_neg_integer() | nil,
           set_dlr_level: boolean(),
           http_set_dlr_method: boolean()
         }
-
-  @max_int64 9_223_372_036_854_775_807
 
   @spec new(keyword()) ::
           {:ok, t()}
@@ -38,8 +32,6 @@ defmodule JasminEx.Routing.User do
              | :invalid_username
              | :invalid_secret
              | :invalid_enabled
-             | :invalid_amount
-             | :amount_overflow
              | :invalid_dlr_permission}
   def new(attrs) when is_list(attrs) do
     with {:ok, group} <- require_group(Keyword.get(attrs, :group)),
@@ -47,8 +39,6 @@ defmodule JasminEx.Routing.User do
          {:ok, username} <- validate_username(Keyword.get(attrs, :username)),
          {:ok, enabled} <- validate_enabled(Keyword.get(attrs, :enabled, true)),
          {:ok, credential} <- Credential.hash(Keyword.get(attrs, :secret)),
-         {:ok, balance_minor} <- validate_optional_amount(Keyword.get(attrs, :balance_minor)),
-         {:ok, submit_quota} <- validate_optional_amount(Keyword.get(attrs, :submit_quota)),
          {:ok, set_dlr_level} <-
            validate_dlr_permission(Keyword.get(attrs, :set_dlr_level, true)),
          {:ok, http_set_dlr_method} <-
@@ -60,8 +50,6 @@ defmodule JasminEx.Routing.User do
          username: username,
          credential: credential,
          enabled: enabled,
-         balance_minor: balance_minor,
-         submit_quota: submit_quota,
          set_dlr_level: set_dlr_level,
          http_set_dlr_method: http_set_dlr_method
        }}
@@ -106,15 +94,4 @@ defmodule JasminEx.Routing.User do
 
   defp validate_dlr_permission(value) when is_boolean(value), do: {:ok, value}
   defp validate_dlr_permission(_value), do: {:error, :invalid_dlr_permission}
-
-  defp validate_optional_amount(nil), do: {:ok, nil}
-
-  defp validate_optional_amount(amount) when is_integer(amount) and amount < 0,
-    do: {:error, :invalid_amount}
-
-  defp validate_optional_amount(amount) when is_integer(amount) and amount > @max_int64,
-    do: {:error, :amount_overflow}
-
-  defp validate_optional_amount(amount) when is_integer(amount), do: {:ok, amount}
-  defp validate_optional_amount(_amount), do: {:error, :invalid_amount}
 end

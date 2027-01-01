@@ -3,18 +3,13 @@ defmodule JasminEx.HttpApi.Router do
 
   use Plug.Router
 
-  alias JasminEx.Billing.Queries
   alias JasminEx.Dlr.Request, as: DlrRequest
   alias JasminEx.HttpApi.Metrics
   alias JasminEx.HttpApi.Response
   alias JasminEx.MtSubmitPipeline
-  alias JasminEx.MtSubmitPipeline.Production
   alias JasminEx.Routing
-  alias JasminEx.Routing.Routable
 
   @send_keys ~w(username password to from content hex-content coding dlr dlr-url dlr-level dlr-method)
-  @rate_keys ~w(username password to from content hex-content coding)
-  @balance_keys ~w(username password)
 
   plug(:match)
   plug(:dispatch)
@@ -43,16 +38,6 @@ defmodule JasminEx.HttpApi.Router do
   post "/send" do
     {conn, result} = send_request(conn)
     finish(conn, :send, send_response(result))
-  end
-
-  post "/rate" do
-    {conn, result} = rate_request(conn)
-    finish(conn, :rate, Response.from(result))
-  end
-
-  post "/balance" do
-    {conn, result} = balance_request(conn)
-    finish(conn, :balance, Response.from(result))
   end
 
   match _ do
@@ -91,26 +76,6 @@ defmodule JasminEx.HttpApi.Router do
     end
   end
 
-  defp rate_request(conn) do
-    case read_authenticated_form(conn, @rate_keys) do
-      {:ok, conn, user, params} ->
-        {conn, quote_rate_request(opts(conn).router, user, params)}
-
-      {:error, reason} ->
-        {conn, {:error, reason}}
-    end
-  end
-
-  defp balance_request(conn) do
-    case read_authenticated_form(conn, @balance_keys) do
-      {:ok, conn, user, _params} ->
-        {conn, Queries.balance(Routing.snapshot(opts(conn).router), user.uid)}
-
-      {:error, reason} ->
-        {conn, {:error, reason}}
-    end
-  end
-
   defp read_authenticated_form(conn, allowed) do
     with :ok <- require_urlencoded(conn),
          {:ok, conn, params} <- parse_form(conn),
@@ -118,48 +83,6 @@ defmodule JasminEx.HttpApi.Router do
          :ok <- reject_unknown(params, allowed),
          {:ok, user} <- authenticate(opts(conn).router, params) do
       {:ok, conn, user, params}
-    end
-  end
-
-  defp quote_rate_request(router, user, params) do
-    with {:ok, input} <- pipeline_input(user, params),
-         {:ok, content} <- rate_content(params, input) do
-      quote_rate(router, user, params, content)
-    end
-  end
-
-  defp rate_content(params, input) do
-    if Map.has_key?(params, "content") or Map.has_key?(params, "hex-content") do
-      case Production.validate_payload(input) do
-        {:ok, %{encoded_short_message: encoded}} when byte_size(encoded) > 254 ->
-          {:error, :message_too_long}
-
-        {:ok, payload} ->
-          {:ok, payload.content}
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-    else
-      {:ok, ""}
-    end
-  end
-
-  defp quote_rate(router, user, params, content) do
-    snapshot = Routing.snapshot(router)
-    group = snapshot.groups[user.gid]
-
-    with {:ok, to} <- require_param(params, "to", :missing_to),
-         {:ok, routable} <-
-           Routable.new(
-             user: user,
-             group: group,
-             source: Map.get(params, "from", ""),
-             destination: to,
-             content: content,
-             tags: []
-           ) do
-      Queries.quote(snapshot, routable)
     end
   end
 
@@ -252,13 +175,6 @@ defmodule JasminEx.HttpApi.Router do
   defp require_dlr_available(_opts, %DlrRequest{enabled: true}), do: {:error, :dlr_unavailable}
 
   defp send_response(result), do: Response.from(result)
-
-  defp require_param(params, key, reason) do
-    case Map.get(params, key) do
-      value when is_binary(value) and value != "" -> {:ok, value}
-      _missing -> {:error, reason}
-    end
-  end
 
   defp maybe_put(map, _key, value) when value in [nil, ""], do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)

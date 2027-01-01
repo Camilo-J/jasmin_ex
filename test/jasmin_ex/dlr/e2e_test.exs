@@ -661,9 +661,7 @@ defmodule JasminEx.Dlr.E2ETest do
         uid: "u1",
         username: "alice",
         secret: "s3cret",
-        group: group,
-        balance_minor: 500,
-        submit_quota: 4
+        group: group
       )
 
     {:ok, ref} = ConnectorRef.new(connector_id)
@@ -674,9 +672,7 @@ defmodule JasminEx.Dlr.E2ETest do
         kind: :static,
         order: 10,
         connector: ref,
-        filters: [filter],
-        rate_minor: 100,
-        precharge_percent: 10
+        filters: [filter]
       )
   end
 
