@@ -37,6 +37,17 @@ defmodule JasminEx.HttpApi.ConfigTest do
     end
   end
 
+  test "idempotency retention defaults to a day and needs at least one hour" do
+    assert Config.new().idempotency_ttl_s == 86_400
+    assert Config.new(idempotency_ttl_s: 3_600).idempotency_ttl_s == 3_600
+
+    for value <- [3_599, 0, "3600", 3_600.0, nil] do
+      assert_raise ArgumentError,
+                   "HTTP API idempotency_ttl_s must be an integer of at least 3600",
+                   fn -> Config.new(idempotency_ttl_s: value) end
+    end
+  end
+
   test "rejects non-keyword configuration before starting the listener" do
     assert_raise ArgumentError, "HTTP API configuration must be a keyword list", fn ->
       Config.new(%{})

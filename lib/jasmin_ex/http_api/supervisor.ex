@@ -31,6 +31,8 @@ defmodule JasminEx.HttpApi.Supervisor do
     concat_reference = Keyword.get(opts, :concat_reference)
     dlr_store = Keyword.get(opts, :dlr_store)
     dlr_config = Keyword.get(opts, :dlr_config)
+    idempotency = Keyword.get(opts, :idempotency)
+    journal_store = Keyword.get(opts, :journal_store)
 
     Supervisor.init(
       [
@@ -49,7 +51,10 @@ defmodule JasminEx.HttpApi.Supervisor do
                 concat: config.concat,
                 max_segments: config.max_segments,
                 dlr_store: dlr_store,
-                dlr_config: dlr_config
+                dlr_config: dlr_config,
+                idempotency: idempotency,
+                idempotency_ttl_ms: config.idempotency_ttl_s * 1_000,
+                journal_store: journal_store
               }},
            scheme: :http,
            port: config.port,

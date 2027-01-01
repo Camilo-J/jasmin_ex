@@ -5,16 +5,18 @@ defmodule JasminEx.MtSubmitPipeline.SegmentDispatch do
   Every envelope is validated before the first publish, so a `:pre_publish`
   error means nothing reached the queue. Publishing stops at the first failure;
   from then on earlier segments may already be queued (`:post_publish`).
+  A resumed message passes the gateway ids already sent: they are validated with
+  the rest but not published again.
   """
 
   alias JasminEx.Messaging.Envelope
   alias JasminEx.Messaging.WorkQueue
 
-  @spec run(term(), String.t(), term()) ::
+  @spec run(term(), String.t(), term(), MapSet.t(String.t())) ::
           {:ok, String.t()} | {:error, :pre_publish | :post_publish, atom()}
-  def run(queue, message_id, envelopes) do
+  def run(queue, message_id, envelopes, sent \\ MapSet.new()) do
     case validate_envelopes(message_id, envelopes) do
-      :ok -> publish_all(queue, message_id, envelopes)
+      :ok -> publish_all(queue, message_id, Enum.reject(envelopes, &(&1.gateway_id in sent)))
       {:error, reason} -> {:error, :pre_publish, reason}
     end
   end

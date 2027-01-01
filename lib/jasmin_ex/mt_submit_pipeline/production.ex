@@ -90,6 +90,29 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
+  @doc false
+  # Rebuilds an interrupted message with the decisions stored at its checkpoint:
+  # nothing is routed or allocated again.
+  def resume_prepare(%{encoded_short_message: encoded} = message, message_id, _checkpoint)
+      when byte_size(encoded) <= @max_encoded_octets,
+      do: {:ok, Map.put(message, :message_id, message_id)}
+
+  def resume_prepare(message, message_id, %{concat: concat, reference: reference}) do
+    with {:ok, plan} <-
+           plan(message, concat: concat, max_segments: 255, reference: reference) do
+      multipart = %{plan: plan, reference: reference, lease: nil}
+      {:ok, Map.merge(message, %{message_id: message_id, multipart: multipart})}
+    end
+  end
+
+  @doc false
+  def envelopes(%{multipart: multipart} = message, opts),
+    do: child_envelopes(message, opts, multipart)
+
+  def envelopes(message, opts) do
+    with {:ok, envelope} <- envelope(message, opts), do: {:ok, [envelope]}
+  end
+
   def envelope(message, opts \\ %{}) do
     ttl_ms = Map.get(opts, :ttl_ms, @default_ttl_ms)
     now = DateTime.utc_now()
@@ -229,10 +252,11 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
-  defp release_reference(%{multipart: %{lease: %Lease{} = lease}}, opts),
+  @doc false
+  def release_reference(%{multipart: %{lease: %Lease{} = lease}}, opts),
     do: release_lease(lease, opts)
 
-  defp release_reference(_message, _opts), do: :ok
+  def release_reference(_message, _opts), do: :ok
 
   defp release_lease(%Lease{} = lease, opts) do
     ConcatReference.release(Map.get(opts, :concat_reference), lease)
@@ -326,7 +350,8 @@ defmodule JasminEx.MtSubmitPipeline.Production do
   defp request_receipt?(%{dlr_request: %DlrRequest{request_receipt: true}}), do: true
   defp request_receipt?(_opts), do: false
 
-  defp register_dlr(message, opts) do
+  @doc false
+  def register_dlr(message, opts) do
     case Map.get(opts, :dlr_request) do
       %DlrRequest{register_callback: true} = request ->
         persist_dlr(message, request, opts)
@@ -364,7 +389,8 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
-  defp delete_dlr(message, opts) do
+  @doc false
+  def delete_dlr(message, opts) do
     case {Map.get(opts, :dlr_request), Map.get(opts, :dlr_store)} do
       {%DlrRequest{register_callback: true}, store} when not is_nil(store) ->
         DlrMap.delete_request(store, message.message_id)
@@ -465,9 +491,10 @@ defmodule JasminEx.MtSubmitPipeline.Production do
     end
   end
 
-  defp message_id(%{id_fun: fun}) when is_function(fun, 0), do: fun.()
+  @doc false
+  def message_id(%{id_fun: fun}) when is_function(fun, 0), do: fun.()
 
-  defp message_id(_opts) do
+  def message_id(_opts) do
     Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
   end
 end

@@ -24,7 +24,8 @@ defmodule JasminEx.HttpApi.ApplicationTest do
           port: 0,
           concat: :sar,
           max_segments: 3,
-          concat_reference_ttl_s: 120
+          concat_reference_ttl_s: 120,
+          idempotency_ttl_s: 7_200
         ]
       )
 
@@ -55,6 +56,12 @@ defmodule JasminEx.HttpApi.ApplicationTest do
     assert plug_opts.concat_reference_ttl_ms == 120_000
     assert plug_opts.pipeline == JasminEx.MtSubmitPipeline
     assert {ConcatReferenceRedix, %{connection: Connection}} = plug_opts.concat_reference
+    assert plug_opts.idempotency_ttl_ms == 7_200_000
+
+    assert {JasminEx.MtSubmitPipeline.Idempotency.Redix, %{connection: Connection}} =
+             plug_opts.idempotency
+
+    assert {JasminEx.StateStore.Redix, %{connection: Connection}} = plug_opts.journal_store
 
     assert [
              %{id: Connection},

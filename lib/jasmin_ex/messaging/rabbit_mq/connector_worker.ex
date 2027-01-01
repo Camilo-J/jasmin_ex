@@ -225,10 +225,12 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
     record =
       SettlementJournal.dispatching(envelope.gateway_id, envelope.attempt, observed_at_ms(state))
 
-    StateStoreJournal.write(store, record, config.default_expiry_ms)
+    StateStoreJournal.write(store, record, retention_ms(config.default_expiry_ms))
   end
 
   defp persist_dispatching(_state, _envelope), do: {:error, :unavailable}
+
+  defp retention_ms(ttl_ms), do: max(ttl_ms, SettlementJournal.min_retention_ms())
 
   defp persist_known_response(state, envelope, attrs) do
     ttl = state.dlr_outcome_ttl_ms || SettlementJournal.outcome_retention_ms(7_200)
@@ -240,7 +242,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
              record,
              known_attrs(state, envelope, attrs, record.dispatched_at_ms)
            ),
-         :ok <- StateStoreJournal.write(state.store, recorded, ttl) do
+         :ok <- StateStoreJournal.write(state.store, recorded, retention_ms(ttl)) do
       {:ok, recorded.known_response}
     end
   end
@@ -475,7 +477,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp persist_outcome(%{store: store, config: config}, envelope, journal_state, evidence) do
     with {:ok, record} <- StateStoreJournal.read(store, envelope.gateway_id, envelope.attempt),
          {:ok, recorded} <- keep_or_record(record, {journal_state, evidence}),
-         :ok <- StateStoreJournal.write(store, recorded, config.default_expiry_ms) do
+         :ok <-
+           StateStoreJournal.write(store, recorded, retention_ms(config.default_expiry_ms)) do
       {:ok, record.dispatched_at_ms}
     end
   end

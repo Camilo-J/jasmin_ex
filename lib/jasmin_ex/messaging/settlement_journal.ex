@@ -72,6 +72,14 @@ defmodule JasminEx.Messaging.SettlementJournal do
   def known_response(%Record{known_response: known}) when is_map(known), do: {:ok, known}
   def known_response(%Record{}), do: :none
 
+  @min_retention_ms 7_200_000
+
+  @doc """
+  Shortest time a journal record may be kept. An idempotent HTTP retry can
+  publish a second copy for up to one hour, and that copy must still find it.
+  """
+  def min_retention_ms, do: @min_retention_ms
+
   def event_id(connector_id, gateway_id, attempt)
       when is_binary(connector_id) and is_binary(gateway_id) and is_integer(attempt) do
     "#{connector_id}:#{gateway_id}:#{attempt}:submit_sm_resp"

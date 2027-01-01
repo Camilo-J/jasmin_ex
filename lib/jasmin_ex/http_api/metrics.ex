@@ -2,7 +2,7 @@ defmodule JasminEx.HttpApi.Metrics do
   @moduledoc false
 
   @endpoints [:send, :ping, :metrics]
-  @statuses [200, 400, 401, 404, 405, 415, 429, 500, 503]
+  @statuses [200, 400, 401, 404, 405, 409, 415, 422, 429, 500, 503]
 
   def start_link(opts \\ []) when is_list(opts) do
     Agent.start_link(fn -> %{} end, Keyword.take(opts, [:name]))

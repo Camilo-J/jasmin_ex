@@ -330,6 +330,40 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
     stop(worker, agent)
   end
 
+  test "journal records outlive the resume window whatever the configured TTLs" do
+    config =
+      Config.new!(
+        host: "b",
+        username: "u",
+        password: "p",
+        default_expiry_ms: 1_000,
+        confirm_timeout_ms: 50
+      )
+
+    {store, table} = journal_store()
+
+    {worker, agent} =
+      start_bound(config, "alpha",
+        store: store,
+        submit: fn
+          %{gateway_id: "gw-known"} -> {:ok, "smsc-ttl"}
+          _env -> {:unknown, :response_timeout}
+        end,
+        dlr_outcome_ttl_ms: 60_000,
+        republish: fn _action -> :ok end
+      )
+
+    for gateway_id <- ["gw-known", "gw-unresolved"] do
+      {_envelope, payload} = valid_payload(%{gateway_id: gateway_id, expires_at: @future})
+      assert :ok = Fake.deliver(agent, payload)
+      assert ConnectorWorker.inflight(worker) == nil
+    end
+
+    ttls = for {_key, _value, ttl_ms} <- :ets.tab2list(table), do: ttl_ms
+    assert ttls == [7_200_000, 7_200_000]
+    stop(worker, agent)
+  end
+
   defmodule FixedClock do
     def now_ms(ms), do: ms
   end
