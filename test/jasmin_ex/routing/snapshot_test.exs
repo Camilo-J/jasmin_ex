@@ -115,10 +115,53 @@ defmodule JasminEx.Routing.SnapshotTest do
     assert {:ok, restored} = Snapshot.restore(config)
     assert Credential.verify(restored.users["u1"].credential, "s3cret")
 
-    assert {:ok, v3} = Snapshot.restore(write_json(tmp_dir, "v3", legacy(3)))
+    populated_smpp_user =
+      Map.merge(hd(legacy(3)["users"]), %{
+        "smpp_credential" => %{
+          "algorithm" => "pbkdf2-hmac-sha256-v1",
+          "iterations" => 600_000,
+          "salt" => "BBBBBBBBBBBBBBBBBBBBBB==",
+          "digest" => "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        },
+        "max_bindings" => 2
+      })
+
+    v3_with_smpp = Map.put(legacy(3), "users", [populated_smpp_user])
+    assert {:ok, v3} = Snapshot.restore(write_json(tmp_dir, "v3", v3_with_smpp))
     assert %User{uid: "u1", username: "alice"} = user = v3.users["u1"]
     refute Map.has_key?(user, :smpp_credential)
     refute Map.has_key?(user, :max_bindings)
+
+    v6_with_smpp =
+      Map.merge(legacy(3), %{
+        "version" => 6,
+        "users" => [
+          Map.merge(populated_smpp_user, %{
+            "set_dlr_level" => false,
+            "http_set_dlr_method" => true
+          })
+        ],
+        "segment_dispatches" => []
+      })
+
+    v6_config = write_json(tmp_dir, "v6-smpp", v6_with_smpp)
+    assert {:ok, v6} = Snapshot.restore(v6_config)
+
+    assert %User{
+             uid: "u1",
+             username: "alice",
+             set_dlr_level: false,
+             http_set_dlr_method: true
+           } = v6_user = v6.users["u1"]
+
+    refute Map.has_key?(v6_user, :smpp_credential)
+    refute Map.has_key?(v6_user, :max_bindings)
+
+    assert :ok = Snapshot.write(v6, v6_config)
+    rewritten = File.read!(v6_config.snapshot_path)
+    refute rewritten =~ "smpp_credential"
+    refute rewritten =~ "max_bindings"
+    refute rewritten =~ "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
 
     assert {:error, {:restore_failed, :invalid_state}} =
              Snapshot.restore(write_json(tmp_dir, "v6-legacy", Map.put(legacy(2), "version", 6)))
