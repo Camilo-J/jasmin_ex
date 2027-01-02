@@ -80,6 +80,16 @@ defmodule JasminEx.Messaging.SettlementJournal do
 
   def record_known_response(%Record{}, _known), do: {:error, :outcome_already_recorded}
 
+  @doc """
+  Attaches a response to the record without changing its state, for a message
+  that settles without a DLR event but may still be handed to another reader.
+  """
+  def remember_response(%Record{} = record, known) when is_map(known) do
+    with {:ok, known_response} <- build_known_response(known) do
+      {:ok, %{record | known_response: known_response}}
+    end
+  end
+
   def known_response(%Record{known_response: known}) when is_map(known), do: {:ok, known}
   def known_response(%Record{}), do: :none
 

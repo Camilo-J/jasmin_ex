@@ -62,11 +62,21 @@ defmodule JasminEx.Smpp.ConnectorSupervisor do
 end
 
 defmodule JasminEx.Smpp.ConnectorSupervisor.LifecycleForwarder do
-  @moduledoc false
+  @moduledoc """
+  Passes the client's bind and bind-loss notices to every worker of a connector
+  and replays the bound state to a worker that starts later. A restarted
+  forwarder learns that state from the workers still running.
+  """
   use GenServer
 
+  alias JasminEx.Smpp.Client.Config
+
   def name(id), do: :"jasmin_ex.lifecycle_forwarder.#{id}"
-  def worker_name(id), do: :"jasmin_ex.connector_worker.#{id}"
+
+  def worker_name(id, index \\ 1)
+  def worker_name(id, 1), do: :"jasmin_ex.connector_worker.#{id}"
+
+  def worker_name(id, index), do: :"jasmin_ex.connector_worker#{index}.#{id}"
 
   def start_link(id, owner),
     do: GenServer.start_link(__MODULE__, {id, owner}, name: name(id))
@@ -78,34 +88,88 @@ defmodule JasminEx.Smpp.ConnectorSupervisor.LifecycleForwarder do
     end
   end
 
+  @impl true
   def init({id, owner}) do
-    worker =
-      case Process.whereis(worker_name(id)) do
-        pid when is_pid(pid) ->
-          Process.monitor(pid)
-          pid
+    workers =
+      for index <- 1..Config.max_submit_window(),
+          pid = Process.whereis(worker_name(id, index)),
+          into: %{},
+          do: {pid, Process.monitor(pid)}
 
-        nil ->
-          nil
+    {:ok, %{owner: Process.monitor(owner), workers: workers, bound: :unknown}}
+  end
+
+  @impl true
+  def handle_info({:worker, worker}, state) do
+    case state.bound do
+      {:bound, notice} -> send(worker, notice)
+      :unknown -> ask_bound(Map.delete(state.workers, worker))
+      :lost -> :ok
+    end
+
+    workers = Map.put_new_lazy(state.workers, worker, fn -> Process.monitor(worker) end)
+    {:noreply, %{state | workers: workers}}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{owner: ref} = state),
+    do: {:stop, :normal, state}
+
+  def handle_info({:DOWN, _, :process, pid, _}, state),
+    do: {:noreply, %{state | workers: Map.delete(state.workers, pid)}}
+
+  def handle_info({:bound_report, notice}, %{bound: :unknown} = state),
+    do: {:noreply, forward(%{state | bound: {:bound, notice}}, notice)}
+
+  def handle_info({:bound_report, _notice}, state), do: {:noreply, state}
+
+  def handle_info({:smpp_bound, _, _} = notice, state),
+    do: {:noreply, forward(%{state | bound: {:bound, notice}}, notice)}
+
+  def handle_info(notice, state), do: {:noreply, forward(%{state | bound: :lost}, notice)}
+
+  defp forward(state, notice) do
+    Enum.each(Map.keys(state.workers), &send(&1, notice))
+    state
+  end
+
+  defp ask_bound(workers),
+    do: Enum.each(Map.keys(workers), &send(&1, {:report_bound, self()}))
+end
+
+defmodule JasminEx.Smpp.ConnectorSupervisor.WorkerPool do
+  @moduledoc """
+  The workers of one connector, one for each slot of its submit window.
+
+  They have a supervisor of their own so that a crashing worker never spends the
+  restart budget that protects the client. Its own limit is set high on purpose:
+  reaching it would restart the pool at the connector's expense.
+  """
+  use Supervisor
+
+  alias JasminEx.Messaging.RabbitMQ.ConnectorWorker
+  alias JasminEx.Smpp.ConnectorSupervisor.Instance
+  alias JasminEx.Smpp.ConnectorSupervisor.LifecycleForwarder
+
+  def start_link(instance, connector_id, window, worker_opts),
+    do: Supervisor.start_link(__MODULE__, {instance, connector_id, window, worker_opts})
+
+  @impl true
+  def init({instance, connector_id, window, worker_opts}) do
+    children =
+      for index <- 1..window do
+        opts =
+          Keyword.put(worker_opts, :name, LifecycleForwarder.worker_name(connector_id, index))
+
+        %{
+          id: {:connector_worker, index},
+          start: {Instance, :start_worker, [opts, connector_id, instance]},
+          restart: :transient,
+          type: :worker,
+          modules: [ConnectorWorker]
+        }
       end
 
-    {:ok, {Process.monitor(owner), worker, []}}
-  end
-
-  def handle_info({:worker, w}, {o, _, b}) do
-    Enum.each(b, &send(w, &1))
-    Process.monitor(w)
-    {:noreply, {o, w, b}}
-  end
-
-  def handle_info({:DOWN, r, :process, _, _}, {r, _, _} = s), do: {:stop, :normal, s}
-  def handle_info({:DOWN, _, :process, w, _}, {o, w, b}), do: {:noreply, {o, nil, b}}
-  def handle_info({:DOWN, _, :process, _, _}, s), do: {:noreply, s}
-
-  def handle_info(m, {o, w, _}) do
-    if is_pid(w), do: send(w, m)
-    bound = if match?({:smpp_bound, _, _}, m), do: [m], else: []
-    {:noreply, {o, w, bound}}
+    Supervisor.init(children, strategy: :one_for_one, max_restarts: 10_000, max_seconds: 1)
   end
 end
 
@@ -122,6 +186,8 @@ defmodule JasminEx.Smpp.ConnectorSupervisor.Instance do
   alias JasminEx.Smpp.Client
   alias JasminEx.Smpp.Client.Config
   alias JasminEx.Smpp.ConnectorSupervisor.LifecycleForwarder
+  alias JasminEx.Smpp.ConnectorSupervisor.WorkerPool
+  alias JasminEx.Smpp.SubmitLimiter
   alias JasminEx.StateStore.Config, as: StateStoreConfig
   alias JasminEx.StateStore.Redix, as: StateStoreRedix
 
@@ -132,23 +198,16 @@ defmodule JasminEx.Smpp.ConnectorSupervisor.Instance do
     Client.start_link(Keyword.put(opts, :lifecycle_notify, LifecycleForwarder.name(id)))
   end
 
-  def start_worker(opts, id) do
-    supervisor = self()
-
+  def start_worker(opts, id, instance) do
     dependencies = [
       store: state_store(),
-      submit: fn envelope ->
-        Client.send_submit_sm(
-          child(supervisor, :smpp_client),
-          struct(JasminEx.Smpp.PDU.Body.SubmitSM, envelope.submit_sm)
-        )
-      end,
+      submit: &submit(instance, &1),
       republish: &WorkQueue.republish/1
     ]
 
     case ConnectorWorker.start_link(Keyword.merge(opts, dependencies)) do
       {:ok, worker} = ok ->
-        case LifecycleForwarder.locate(id, supervisor) do
+        case LifecycleForwarder.locate(id, instance) do
           {:ok, forwarder} ->
             send(forwarder, {:worker, worker})
             ok
@@ -163,13 +222,24 @@ defmodule JasminEx.Smpp.ConnectorSupervisor.Instance do
     end
   end
 
+  defp submit(instance, envelope) do
+    case child(instance, :smpp_client) do
+      client when is_pid(client) ->
+        body = struct(JasminEx.Smpp.PDU.Body.SubmitSM, envelope.submit_sm)
+        Client.send_submit_sm(client, body)
+
+      _stopped ->
+        {:error, :disconnected}
+    end
+  end
+
   @impl true
   def init(opts) do
     {messaging, client_opts} = Keyword.pop(opts, :messaging, messaging_config())
 
     Supervisor.init(
       forwarder_children(messaging, client_opts) ++
-        [client_child(client_opts, messaging) | worker_children(messaging, client_opts)],
+        [client_child(client_opts, messaging) | submit_children(messaging, client_opts)],
       strategy: :one_for_one,
       max_restarts: 3,
       max_seconds: 5
@@ -211,46 +281,60 @@ defmodule JasminEx.Smpp.ConnectorSupervisor.Instance do
     }
   end
 
-  defp worker_children(messaging, opts) when is_list(messaging) do
+  defp submit_children(messaging, opts) when is_list(messaging) do
     if Keyword.get(messaging, :enabled, false) do
-      [worker_child(messaging, opts)]
+      config = Config.new!(opts)
+      [limiter_child(config), pool_child(messaging, opts, config)]
     else
       []
     end
   end
 
-  defp worker_children(_messaging, _opts), do: []
+  defp submit_children(_messaging, _opts), do: []
 
-  defp worker_child(messaging, opts) when is_list(messaging) do
-    client_config = Config.new!(opts)
-    connector_id = client_config.connector_id
+  defp limiter_child(%Config{} = config) do
+    limiter_opts = [
+      name: SubmitLimiter.name(config.connector_id),
+      throughput: config.submit_throughput
+    ]
 
     %{
-      id: :connector_worker,
-      start:
-        {__MODULE__, :start_worker,
-         [
-           [
-             config: MessagingConfig.new!(messaging),
-             connector_id: connector_id,
-             connection_server: Connection,
-             name: LifecycleForwarder.worker_name(connector_id),
-             dlr_enabled:
-               Keyword.get(opts, :dlr_enabled, Keyword.get(messaging, :dlr_enabled, false)),
-             dlr_outcome_ttl_ms:
-               SettlementJournal.outcome_retention_ms(Config.dlr_lifetime_s(client_config)),
-             dlr_publisher:
-               Keyword.get(
-                 opts,
-                 :dlr_known_publisher,
-                 Keyword.get(opts, :dlr_publisher, Keyword.get(messaging, :dlr_publisher))
-               )
-           ],
-           connector_id
-         ]},
-      restart: :transient,
+      id: :submit_limiter,
+      start: {SubmitLimiter, :start_link, [limiter_opts]},
+      restart: :permanent,
       type: :worker,
-      modules: [ConnectorWorker]
+      modules: [SubmitLimiter]
+    }
+  end
+
+  defp pool_child(messaging, opts, %Config{} = client_config) do
+    connector_id = client_config.connector_id
+
+    worker_opts = [
+      config: MessagingConfig.new!(messaging),
+      connector_id: connector_id,
+      connection_server: Connection,
+      limiter: SubmitLimiter.name(connector_id),
+      response_timeout_ms: client_config.response_timeout_ms,
+      dlr_enabled: Keyword.get(opts, :dlr_enabled, Keyword.get(messaging, :dlr_enabled, false)),
+      dlr_outcome_ttl_ms:
+        SettlementJournal.outcome_retention_ms(Config.dlr_lifetime_s(client_config)),
+      dlr_publisher:
+        Keyword.get(
+          opts,
+          :dlr_known_publisher,
+          Keyword.get(opts, :dlr_publisher, Keyword.get(messaging, :dlr_publisher))
+        )
+    ]
+
+    %{
+      id: :connector_workers,
+      start:
+        {WorkerPool, :start_link,
+         [self(), connector_id, client_config.submit_window, worker_opts]},
+      restart: :permanent,
+      type: :supervisor,
+      modules: [WorkerPool]
     }
   end
 

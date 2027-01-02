@@ -34,6 +34,28 @@ defmodule JasminEx.StateStore.IntegrationTest do
     assert StateStore.delete(store, key) == :missing
   end
 
+  test "creates a value once and leaves an existing one untouched", %{harness: harness} do
+    store = StateStoreHarness.store(harness)
+
+    results =
+      1..20
+      |> Task.async_stream(&StateStore.put_new(store, "created-once", "w#{&1}", 5_000),
+        max_concurrency: 20
+      )
+      |> Enum.map(fn {:ok, result} -> result end)
+
+    assert Enum.frequencies(results) == %{:ok => 1, :exists => 19}
+    {:ok, winner} = StateStore.fetch(store, "created-once")
+    assert StateStore.put_new(store, "created-once", "late", 5_000) == :exists
+    assert StateStore.fetch(store, "created-once") == {:ok, winner}
+
+    assert StateStore.put_new(store, "created-expiring", "value", 50) == :ok
+
+    assert StateStoreHarness.eventually(fn ->
+             StateStore.put_new(store, "created-expiring", "again", 1_000) == :ok
+           end)
+  end
+
   test "expires a short-lived value through bounded polling", %{harness: harness} do
     store = StateStoreHarness.store(harness)
 

@@ -551,6 +551,40 @@ defmodule JasminEx.Dlr.LookupPlanTest do
     assert :missing = DlrMap.fetch_request(store, "G1", clock)
   end
 
+  test "an expired submit outcome publishes FAILED with reason VALIDITY_EXPIRED" do
+    {:ok, agent} = Agent.start_link(fn -> %{entries: %{}, events: []} end)
+    store = {Store, agent}
+    clock = {Clock, 1_000}
+    test = self()
+
+    :ok = DlrMap.register(store, request_fixture(%{level: 2}), clock)
+
+    outcome = %{
+      kind: :submit_outcome,
+      event_id: "out-expired",
+      gateway_id: "G1",
+      connector_id: "c1",
+      attempt: 1,
+      segment_index: 1,
+      total_segments: 1,
+      outcome: :failed,
+      reason: "VALIDITY_EXPIRED",
+      dispatched_at_ms: 900,
+      observed_at_ms: 1_000,
+      deadline_ms: 80_000
+    }
+
+    assert :ok =
+             LookupPlan.process_event(outcome,
+               store: store,
+               clock: clock,
+               publisher: fn job -> send(test, {:published, job}) && :ok end
+             )
+
+    assert_receive {:published, %{level: 2, payload: payload}}
+    assert %{"status" => "FAILED", "reason" => "VALIDITY_EXPIRED"} = payload
+  end
+
   test "multipart level 2 with one unresolved submit closes SUBMIT_UNCONFIRMED once sibling delivers" do
     {:ok, agent} = Agent.start_link(fn -> %{entries: %{}, events: []} end)
     store = {Store, agent}

@@ -10,6 +10,7 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
   alias JasminEx.Smpp.ConnectorSupervisor
   alias JasminEx.Smpp.ConnectorSupervisor.Instance
   alias JasminEx.Smpp.ConnectorSupervisor.LifecycleForwarder
+  alias JasminEx.Smpp.ConnectorSupervisor.WorkerPool
   alias JasminEx.Smpp.FakeSMSC
   alias JasminEx.Smpp.PDU.Body
   alias JasminEx.StateStore.Redix, as: StateStoreRedix
@@ -25,7 +26,7 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
 
   test "starts a connector worker after the client when messaging is enabled" do
     opts = Keyword.put(connector_config(1111), :messaging, enabled_messaging())
-    assert {:ok, {_flags, [forwarder, client, worker]}} = Instance.init(opts)
+    assert {:ok, {_flags, [forwarder, client, limiter, pool]}} = Instance.init(opts)
     assert forwarder.id == :lifecycle_forwarder
     assert {LifecycleForwarder, :start_link, ["connector-1111", owner]} = forwarder.start
     assert is_pid(owner)
@@ -33,8 +34,13 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
     assert client.id == :smpp_client
     assert {Instance, :start_client, [client_opts, "connector-1111"]} = client.start
     assert client_opts == connector_config(1111)
-    assert worker.id == :connector_worker
-    assert {Instance, :start_worker, [worker_opts, "connector-1111"]} = worker.start
+    assert limiter.id == :submit_limiter
+    assert pool.id == :connector_workers
+    assert {WorkerPool, :start_link, [_instance, "connector-1111", 10, worker_opts]} = pool.start
+    assert {:ok, {_, workers}} = WorkerPool.init({self(), "connector-1111", 10, worker_opts})
+    assert length(workers) == 10
+    assert [%{id: {:connector_worker, 1}} = worker | _] = workers
+    assert {Instance, :start_worker, [worker_opts, "connector-1111", _]} = worker.start
     assert worker_opts[:name] == LifecycleForwarder.worker_name("connector-1111")
     assert worker_opts[:connection_server] == Connection
 
@@ -52,8 +58,8 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
       |> Keyword.put(:dlr_closed_retention, 300)
       |> Keyword.put(:messaging, enabled_messaging() ++ [dlr_enabled: true])
 
-    assert {:ok, {_flags, [_forwarder, _client, worker]}} = Instance.init(opts)
-    assert {Instance, :start_worker, [worker_opts, "connector-1111"]} = worker.start
+    assert {:ok, {_flags, [_forwarder, _client, _limiter, pool]}} = Instance.init(opts)
+    assert {WorkerPool, :start_link, [_instance, "connector-1111", 10, worker_opts]} = pool.start
     assert worker_opts[:dlr_enabled] == true
     assert worker_opts[:dlr_outcome_ttl_ms] == SettlementJournal.outcome_retention_ms(900)
   end
@@ -167,11 +173,13 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
     {:ok, port, smsc} = FakeSMSC.start_link()
 
     {:ok, inst} =
-      Instance.start_link(Keyword.put(connector_config(port), :messaging, enabled_messaging()))
+      Instance.start_link(
+        Keyword.merge(connector_config(port), messaging: enabled_messaging(), submit_window: 1)
+      )
 
     assert :ok = wait_until(fn -> live_bound?(inst) end)
     client = child_pid(inst, :smpp_client)
-    worker = child_pid(inst, :connector_worker)
+    worker = first_worker(inst)
     worker_state = :sys.get_state(worker)
     assert {StateStoreRedix, %{connection: JasminEx.StateStore.Connection}} = worker_state.store
     assert is_function(worker_state.submit, 1) and is_function(worker_state.republish, 1)
@@ -179,7 +187,7 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
 
     assert :ok =
              wait_until(fn ->
-               child_pid(inst, :connector_worker) != worker and live_bound?(inst)
+               first_worker(inst) != worker and live_bound?(inst)
              end)
 
     assert child_pid(inst, :smpp_client) == client
@@ -193,11 +201,13 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
     connector_id = "connector-#{port}"
 
     {:ok, inst} =
-      Instance.start_link(Keyword.put(connector_config(port), :messaging, enabled_messaging()))
+      Instance.start_link(
+        Keyword.merge(connector_config(port), messaging: enabled_messaging(), submit_window: 1)
+      )
 
     assert :ok = wait_until(fn -> live_bound?(inst) end)
     client = child_pid(inst, :smpp_client)
-    worker = child_pid(inst, :connector_worker)
+    worker = first_worker(inst)
     forwarder = child_pid(inst, :lifecycle_forwarder)
     name = LifecycleForwarder.name(connector_id)
     assert Process.whereis(name) == forwarder
@@ -218,7 +228,7 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
     assert Process.whereis(name) == repaired
 
     {_state, %{config: %{lifecycle_notify: ^name}}} = :sys.get_state(client)
-    assert child_pid(inst, :connector_worker) == worker
+    assert first_worker(inst) == worker
     assert :sys.get_state(worker).bound
 
     GenServer.stop(smsc)
@@ -226,13 +236,67 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
     assert :ok =
              wait_until(fn ->
                Process.alive?(client) and Process.alive?(worker) and
-                 child_pid(inst, :connector_worker) == worker and
+                 first_worker(inst) == worker and
                  not :sys.get_state(worker).bound
              end)
 
     assert Process.alive?(client)
     assert child_pid(inst, :smpp_client) == client
     Enum.each([inst, conn], &GenServer.stop/1)
+  end
+
+  test "every worker of the window follows bind, bind loss and restarts" do
+    {:ok, conn} = __MODULE__.StubConnection.start()
+    {:ok, port, smsc} = FakeSMSC.start_link()
+
+    {:ok, inst} =
+      Instance.start_link(
+        Keyword.merge(connector_config(port), messaging: enabled_messaging(), submit_window: 3)
+      )
+
+    assert :ok = wait_until(fn -> all_bound?(inst, 3) end)
+    client = child_pid(inst, :smpp_client)
+
+    for _ <- 1..12 do
+      worker = List.first(workers(inst))
+      ref = Process.monitor(worker)
+      Process.exit(worker, :kill)
+      assert_receive {:DOWN, ^ref, _, _, _}
+      assert :ok = wait_until(fn -> all_bound?(inst, 3) end)
+    end
+
+    assert Process.alive?(inst)
+    assert child_pid(inst, :smpp_client) == client
+
+    forwarder = child_pid(inst, :lifecycle_forwarder)
+    Process.exit(forwarder, :kill)
+
+    assert :ok =
+             wait_until(fn ->
+               repaired = child_pid(inst, :lifecycle_forwarder)
+               is_pid(repaired) and repaired != forwarder
+             end)
+
+    restarted = List.last(workers(inst))
+    Process.exit(restarted, :kill)
+    assert :ok = wait_until(fn -> all_bound?(inst, 3) and restarted not in workers(inst) end)
+
+    GenServer.stop(smsc)
+
+    assert :ok =
+             wait_until(fn -> Enum.all?(workers(inst), &(not :sys.get_state(&1).bound)) end)
+
+    Enum.each([inst, conn], &GenServer.stop/1)
+  end
+
+  test "worker names of different connectors never collide" do
+    refute LifecycleForwarder.worker_name("a.2") == LifecycleForwarder.worker_name("a", 2)
+  end
+
+  test "rejects invalid submit options at startup" do
+    assert_raise ArgumentError, ~r/submit_window/, fn ->
+      ConnectorSupervisor.init(Keyword.put(connector_config(1111), :submit_window, 0))
+    end
   end
 
   test "normalizes zero, one, and multiple connector configurations" do
@@ -493,7 +557,22 @@ defmodule JasminEx.Smpp.ConnectorSupervisorTest do
 
   defp live_bound?(inst) do
     Client.status(child_pid(inst, :smpp_client)) == :bound and
-      :sys.get_state(child_pid(inst, :connector_worker)).bound
+      :sys.get_state(first_worker(inst)).bound
+  end
+
+  defp first_worker(inst),
+    do: inst |> child_pid(:connector_workers) |> child_pid({:connector_worker, 1})
+
+  defp workers(inst) do
+    for {_id, pid, _, _} <- Supervisor.which_children(child_pid(inst, :connector_workers)),
+        do: pid
+  end
+
+  defp all_bound?(inst, count) do
+    pids = workers(inst)
+
+    length(pids) == count and
+      Enum.all?(pids, &(is_pid(&1) and Process.alive?(&1) and :sys.get_state(&1).bound))
   end
 
   defp child_pid(supervisor, id) do

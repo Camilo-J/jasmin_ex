@@ -635,6 +635,7 @@ defmodule JasminEx.Dlr.LookupPlan do
       raw_smsc_id: nil,
       submit_proven: false,
       uncorrelatable: true,
+      reason: if(event.reason == "VALIDITY_EXPIRED", do: event.reason),
       dispatched_at_ms: Map.get(event, :dispatched_at_ms)
     }
   end

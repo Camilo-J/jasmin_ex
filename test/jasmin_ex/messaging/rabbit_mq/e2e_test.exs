@@ -26,6 +26,9 @@ defmodule JasminEx.Messaging.RabbitMQ.E2ETest do
       :ok
     end
 
+    def put_new(table, key, value, ttl_ms),
+      do: if(:ets.insert_new(table, {key, value, ttl_ms}), do: :ok, else: :exists)
+
     def fetch(table, key) do
       case :ets.lookup(table, key) do
         [{^key, value, _ttl_ms}] -> {:ok, value}
@@ -77,20 +80,26 @@ defmodule JasminEx.Messaging.RabbitMQ.E2ETest do
   end
 
   @tag :retry_quarantine
-  test "proven never-reached work retries then is terminal when attempts are exhausted", %{
+  test "proven never-reached work retries past max_attempts until its validity ends", %{
     harness: harness,
     config: config
   } do
     stack = start_stack(harness, config, submit: &never_reached_submit/1)
-    publish_envelope!(stack, "gw-retry")
+    window_ms = 2 * Client.wait_queue_ttl_ms() + 2_000
+
+    expires_at =
+      DateTime.utc_now() |> DateTime.add(window_ms, :millisecond) |> DateTime.to_iso8601()
+
+    publish_envelope!(stack, "gw-retry", %{expires_at: expires_at})
     stack = bind_client!(stack)
 
     assert {:basic_deliver, payload, _} =
-             await_deliver(stack, quarantine_name(stack), 2 * Client.wait_queue_ttl_ms() + 5_000)
+             await_deliver(stack, quarantine_name(stack), window_ms + 10_000)
 
     assert {:ok, quarantined} = Envelope.decode(payload)
     assert quarantined.gateway_id == "gw-retry"
-    assert quarantined.attempt == 3
+    assert quarantined.attempt == 4
+    assert quarantined.max_attempts == 6
     assert :json.decode(payload)["evidence"]["stage"] == "pre_write"
     assert_settled_empty(stack)
     stop_pid(stack.worker)
@@ -98,6 +107,7 @@ defmodule JasminEx.Messaging.RabbitMQ.E2ETest do
     assert journal_state(stack, "gw-retry", 1) == :not_sent
     assert journal_state(stack, "gw-retry", 2) == :not_sent
     assert journal_state(stack, "gw-retry", 3) == :not_sent
+    assert journal_state(stack, "gw-retry", 4) == :not_sent
     stop_stack(%{stack | worker: nil})
   end
 
@@ -516,6 +526,7 @@ defmodule JasminEx.Messaging.RabbitMQ.E2ETest do
         store: {JournalStore, stack.table},
         submit: fn envelope -> submit_via_slot(stack.client_slot, envelope) end,
         republish: republish,
+        response_timeout_ms: 1_500,
         name: nil
       )
 

@@ -17,6 +17,7 @@ defmodule JasminEx.Application do
   alias JasminEx.MtSubmitPipeline.Idempotency.Redix, as: IdempotencyRedix
   alias JasminEx.Routing.Config, as: RoutingConfig
   alias JasminEx.Routing.Router
+  alias JasminEx.Smpp.Client.Config, as: ConnectorConfig
   alias JasminEx.Smpp.ConnectorSupervisor
   alias JasminEx.StateStore.Config, as: StateStoreConfig
   alias JasminEx.StateStore.Redix, as: StateStore
@@ -260,12 +261,24 @@ defmodule JasminEx.Application do
                options,
                :journal_store,
                {StateStore, StateStore.context(state_store_config)}
-             )
+             ),
+           submit_validity: submit_validity(Keyword.get(config, :smpp_connectors, []))
          ] ++ http_dlr_dependencies(dlr_options)}
       ]
     else
       []
     end
+  end
+
+  defp submit_validity([]), do: %{}
+
+  defp submit_validity(connectors) do
+    connectors = if Keyword.keyword?(connectors), do: [connectors], else: connectors
+
+    Map.new(connectors, fn connector ->
+      options = Enum.to_list(connector)
+      {options[:connector_id], ConnectorConfig.submit_validity!(options)}
+    end)
   end
 
   defp http_dlr_dependencies([]), do: []

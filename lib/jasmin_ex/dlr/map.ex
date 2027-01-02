@@ -246,7 +246,8 @@ defmodule JasminEx.Dlr.Map do
          {:ok, deadline_s} <- positive_int_or_default(attrs, :deadline_s, @default_window_s),
          {:ok, closed_retention_s} <-
            positive_int_or_default(attrs, :closed_retention_s, @default_window_s),
-         {:ok, expiry_s} <- expiry_s(attrs) do
+         {:ok, expiry_s} <- expiry_s(attrs),
+         {:ok, hold_s} <- hold_s(attrs) do
       {:ok,
        %{
          version: 1,
@@ -263,7 +264,7 @@ defmodule JasminEx.Dlr.Map do
          closed_retention_s: closed_retention_s,
          expiry_s: expiry_s,
          created_at_ms: now_ms,
-         expires_at_ms: now_ms + expiry_s * 1000
+         expires_at_ms: now_ms + (hold_s + expiry_s) * 1000
        }}
     end
   end
@@ -449,6 +450,13 @@ defmodule JasminEx.Dlr.Map do
   defp expiry_s(attrs) do
     case Map.get(attrs, :expiry_s, @default_expiry_s) do
       expiry when is_integer(expiry) and expiry > 0 -> {:ok, expiry}
+      _ -> {:error, {:malformed_map, :invalid_state}}
+    end
+  end
+
+  defp hold_s(attrs) do
+    case Map.get(attrs, :hold_s, 0) do
+      hold when is_integer(hold) and hold >= 0 -> {:ok, hold}
       _ -> {:error, {:malformed_map, :invalid_state}}
     end
   end

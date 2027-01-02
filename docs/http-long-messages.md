@@ -47,7 +47,7 @@ The limits of this protection:
 - It is not exactly-once delivery to the handset.
 - An SMSC response that times out after the write stays unresolved and is never resent.
 - A resumed copy that waits in a queue for more than two hours after its first copy was sent could be sent again.
-- It assumes one connector worker per connector queue. Two gateways consuming the same connector queue could submit both copies at the same time.
+- Workers and gateways that share a connector queue create the journal record atomically, so they never send the same segment and attempt twice. This relies on the journal record still being there, and on one StateStore shared by all of them.
 - The resumed publish reuses the stored concatenation reference. If `concat_reference_ttl_s` is shorter than the one-hour resume window, that reference may meanwhile be leased to another message for the same destination.
 
 ## API

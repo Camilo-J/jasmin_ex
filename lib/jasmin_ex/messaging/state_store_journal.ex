@@ -16,6 +16,16 @@ defmodule JasminEx.Messaging.StateStoreJournal do
     end
   end
 
+  @doc """
+  Writes the record only when none exists for its message and attempt, so of
+  several writers exactly one creates it.
+  """
+  def create(store, %Record{} = record, ttl_ms) do
+    with {:ok, payload} <- encode(record) do
+      StateStore.put_new(store, key(record.gateway_id, record.attempt), payload, ttl_ms)
+    end
+  end
+
   def read(store, gateway_id, attempt) do
     with {:ok, payload} <- StateStore.fetch(store, key(gateway_id, attempt)) do
       decode(payload)

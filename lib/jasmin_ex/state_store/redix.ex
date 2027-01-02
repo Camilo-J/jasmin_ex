@@ -32,6 +32,19 @@ defmodule JasminEx.StateStore.Redix do
     end
   end
 
+  def put_new(context, key, value, ttl_ms) do
+    with physical_key when is_binary(physical_key) <- Key.encode(context.key_namespace, key) do
+      command = ["SET", physical_key, value, "PX", Integer.to_string(ttl_ms), "NX"]
+
+      case command(context, command) do
+        {:ok, "OK"} -> :ok
+        {:ok, nil} -> :exists
+        {:ok, _unexpected} -> {:error, {:store, :protocol}}
+        {:error, reason} -> mutation_failure(reason)
+      end
+    end
+  end
+
   def delete(context, key) do
     with physical_key when is_binary(physical_key) <- Key.encode(context.key_namespace, key) do
       case command(context, ["DEL", physical_key]) do

@@ -64,7 +64,9 @@ Values marked as attempts are *additional* attempts after the first delivery.
 Each SMPP connector also accepts `dlr_correlation_group`, which defaults to its
 connector id. Open request and aggregate records carry a safety TTL of
 `dlr_deadline + dlr_closed_retention + 3600` seconds (one-hour fixed margin) of
-the connector that submitted the message; after closure and broker confirmation,
+the connector that submitted the message. A request record is kept for that
+connector's `submit_validity` on top of it, because the message may wait that
+long before it is sent. After closure and broker confirmation,
 the compact closed marker and reverse correlation keys expire at
 `closed_at + dlr_closed_retention`. `dlr_expiry_s` and the connector
 `dlr_expiry` were removed.
@@ -180,7 +182,7 @@ the earlier nested `multipart.aggregate_status` proposal, without a public
 | `level` | Integer event stage: `1` for submission acceptance, `2` for delivery. |
 | `status` | Gateway conclusion for this stage, not a raw SMSC status. |
 | `status_origin` | Always `gateway`, including successful outcomes. |
-| `reason` | Included when applicable; `DLR_TIMEOUT` identifies missing delivery evidence at the deadline, and `SUBMIT_UNCONFIRMED` identifies early delivery closure because a segment's submit was never confirmed. |
+| `reason` | Included when applicable; `DLR_TIMEOUT` identifies missing delivery evidence at the deadline, `SUBMIT_UNCONFIRMED` identifies early delivery closure because a segment's submit was never confirmed, and `VALIDITY_EXPIRED` identifies a `FAILED` result for a message, or segment, that the gateway did not send because its validity had ended. |
 | `total_segments` | Number of required segments, including those without evidence. |
 | `segments` | Every segment in index order, without deduplication by SMSC ID. |
 
