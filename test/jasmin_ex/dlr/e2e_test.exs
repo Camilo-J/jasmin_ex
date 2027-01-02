@@ -291,6 +291,16 @@ defmodule JasminEx.Dlr.E2ETest do
              15_000
            )
 
+    assert eventually(
+             fn ->
+               Readiness.status().ready and
+                 Enum.any?(Supervisor.which_children(DlrSupervisor), fn {id, pid, _, _} ->
+                   id == :dlr_lookup_worker and is_pid(pid)
+                 end)
+             end,
+             15_000
+           )
+
     old_lookup =
       DlrSupervisor
       |> Supervisor.which_children()
