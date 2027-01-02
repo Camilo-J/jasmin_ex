@@ -2194,7 +2194,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
           valid_payload(%{gateway_id: "gw-tmp", attempt: 3, max_attempts: 3, expires_at: @future})
 
         assert :ok = Fake.deliver(agent, payload)
-        assert ConnectorWorker.inflight(worker) == nil
+        await(fn -> ConnectorWorker.inflight(worker) == nil end)
         events = Fake.events(agent)
         assert {:republish, {:retry, next}} = find(events, :republish)
         assert {next.attempt, next.max_attempts} == {4, 4}
@@ -2310,7 +2310,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerTest do
       expires_at = DateTime.utc_now() |> DateTime.add(100, :millisecond) |> DateTime.to_iso8601()
       {_envelope, payload} = valid_payload(%{gateway_id: "gw-soon", expires_at: expires_at})
       assert :ok = Fake.deliver(agent, payload)
-      assert ConnectorWorker.inflight(worker) == nil
+      await(fn -> ConnectorWorker.inflight(worker) == nil end)
       assert {:republish, {:quarantine, _, evidence}} = find(Fake.events(agent), :republish)
       assert evidence.reason == :validity_expired
       stop(worker, agent)

@@ -12,6 +12,10 @@ defmodule JasminEx.Smpp.SubmitLimiter do
   seconds, and back to 1 second after 10 seconds without one. Answers that arrive
   during a pause belong to the same episode and do not extend it.
 
+  A process that must keep handling messages uses `request/2` instead of
+  `acquire/2`, reads the answer with `answer/2`, and calls `cancel/2` when it no
+  longer needs the slot.
+
   Callers wait in arrival order. A caller that dies, or whose `:expires_in_ms`
   passes first, takes no slot.
 
@@ -36,6 +40,29 @@ defmodule JasminEx.Smpp.SubmitLimiter do
   @spec acquire(GenServer.server(), keyword()) :: :ok | :expired
   def acquire(server, opts \\ []),
     do: GenServer.call(server, {:acquire, Keyword.get(opts, :expires_in_ms)}, :infinity)
+
+  @doc "Asks for a slot without blocking. The answer arrives as a message."
+  @spec request(GenServer.server(), keyword()) :: :gen_server.request_id()
+  def request(server, opts \\ []),
+    do: :gen_server.send_request(server, {:acquire, Keyword.get(opts, :expires_in_ms)})
+
+  @doc "Reads a received message as the answer to a request."
+  @spec answer(term(), :gen_server.request_id()) :: {:ok, :ok | :expired} | :error | :unrelated
+  def answer(message, request) do
+    case :gen_server.check_response(message, request) do
+      {:reply, reply} -> {:ok, reply}
+      {:error, _reason} -> :error
+      :no_reply -> :unrelated
+    end
+  end
+
+  @doc "Gives up a request and its place in line."
+  @spec cancel(GenServer.server(), :gen_server.request_id()) :: :ok
+  def cancel(server, request) do
+    GenServer.cast(server, {:cancel, self()})
+    _ = :gen_server.receive_response(request, 0)
+    :ok
+  end
 
   @spec throttled(GenServer.server()) :: :ok
   def throttled(server), do: GenServer.call(server, :throttled)
@@ -74,6 +101,15 @@ defmodule JasminEx.Smpp.SubmitLimiter do
       state = %{state | pause_ms: pause_ms, paused_until: now + pause_ms}
       {:reply, :ok, release(cancel_timer(state))}
     end
+  end
+
+  @impl true
+  def handle_cast({:cancel, pid}, state) do
+    {gone, waiting} =
+      Enum.split_with(:queue.to_list(state.waiting), &(elem(elem(&1, 0), 0) == pid))
+
+    Enum.each(gone, fn {_from, monitor, _deadline} -> Process.demonitor(monitor, [:flush]) end)
+    {:noreply, release(cancel_timer(%{state | waiting: :queue.from_list(waiting)}))}
   end
 
   @impl true

@@ -6,6 +6,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerRecoveryTest do
   alias JasminEx.Messaging.RabbitMQ.ConnectorWorker
   alias JasminEx.Messaging.SettlementJournal
   alias JasminEx.Messaging.StateStoreJournal
+  alias JasminEx.Smpp.SubmitLimiter
 
   defmodule Store do
     def start, do: {__MODULE__, :ets.new(:recovery_store, [:public])}
@@ -58,7 +59,13 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerRecoveryTest do
     end
 
     def cancel(_channel, _tag), do: :ok
-    def close_channel(channel), do: Process.exit(channel.pid, :kill) && :ok
+
+    def close_channel(channel) do
+      send(channel.test, {:closed, channel.pid})
+      Process.exit(channel.pid, :kill)
+      :ok
+    end
+
     def ack(channel, tag), do: send(channel.test, {:ack, tag}) && :ok
     def reject(channel, tag, _opts), do: send(channel.test, {:reject, tag}) && :ok
     def declare_queue(_channel, _queue, _opts), do: {:ok, %{message_count: 0}}
@@ -88,6 +95,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerRecoveryTest do
     end
 
     defaults = [
+      id: make_ref(),
       name: nil,
       client: Broker,
       connection: {test, ctx.switch},
@@ -103,9 +111,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerRecoveryTest do
       config: Config.new!(enabled: true, host: "x", username: "u", password: "p")
     ]
 
-    worker =
-      start_supervised!({ConnectorWorker, [id: make_ref()] ++ Keyword.merge(defaults, opts)})
-
+    worker = start_supervised!({ConnectorWorker, Keyword.merge(defaults, opts)})
     {worker, bind(worker)}
   end
 
@@ -132,6 +138,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerRecoveryTest do
     send(worker, {:basic_deliver, payload, meta})
     envelope
   end
+
+  defp waiting(limiter), do: :queue.len(:sys.get_state(limiter).waiting)
 
   defp answer(pid, result), do: send(pid, {:answer, result})
 
@@ -263,6 +271,57 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorkerRecoveryTest do
     assert_receive {:ack, 1}
     refute_receive {:dlr, _key, _payload}, 50
     assert StateStoreJournal.read(ctx.store, "one", 1) == {:ok, sending}
+  end
+
+  describe "waiting for a slot" do
+    setup ctx do
+      limiter = start_supervised!({SubmitLimiter, throughput: 0.01})
+      assert :ok = SubmitLimiter.acquire(limiter)
+      {worker, consumer} = start(ctx, limiter: limiter, id: :waiting_worker)
+      deliver(worker, consumer, "one", 1)
+      assert {:basic_deliver, _payload, _meta} = ConnectorWorker.inflight(worker)
+      %{limiter: limiter, worker: worker, consumer: consumer}
+    end
+
+    test "a bind loss gives the message back at once and frees the place in line", ctx do
+      assert waiting(ctx.limiter) == 1
+      send(ctx.worker, {:smpp_bind_lost, "c1", :tcp_closed})
+      assert ConnectorWorker.inflight(ctx.worker) == nil
+      channel = ctx.consumer.channel.pid
+      assert_receive {:closed, ^channel}
+      assert waiting(ctx.limiter) == 0
+      refute_receive {:submit, _id, _pid}, 20
+      assert StateStoreJournal.read(ctx.store, "one", 1) == :missing
+      bind(ctx.worker)
+    end
+
+    test "a lost channel frees the place in line and consuming resumes", ctx do
+      Process.exit(ctx.consumer.channel.pid, :kill)
+      assert_receive {:consuming, _channel, _tag}
+      assert ConnectorWorker.inflight(ctx.worker) == nil
+      assert waiting(ctx.limiter) == 0
+    end
+
+    test "a shutdown closes the channel without waiting for the slot", ctx do
+      channel = ctx.consumer.channel.pid
+      assert :ok = stop_supervised(:waiting_worker)
+      assert_receive {:closed, ^channel}
+      assert waiting(ctx.limiter) == 0
+      assert StateStoreJournal.read(ctx.store, "one", 1) == :missing
+    end
+  end
+
+  test "a limiter restart does not lose the message that waited for it", ctx do
+    name = :"limiter_#{System.unique_integer([:positive])}"
+    limiter = start_supervised!({SubmitLimiter, name: name, throughput: 0.01})
+    assert :ok = SubmitLimiter.acquire(limiter)
+    {worker, consumer} = start(ctx, limiter: name)
+    deliver(worker, consumer, "one", 1)
+    assert {:basic_deliver, _payload, _meta} = ConnectorWorker.inflight(worker)
+    Process.exit(limiter, :kill)
+    assert_receive {:submit, "one", submitter}
+    answer(submitter, {:ok, "smsc-1"})
+    assert_receive {:ack, 1}
   end
 
   test "crash reports show neither the message nor the recipient", ctx do

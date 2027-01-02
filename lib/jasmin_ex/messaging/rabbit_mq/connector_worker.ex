@@ -14,6 +14,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   margin, counted from the dispatch, before deciding. It waits on a timer, so
   bind loss is still handled: the delivery then goes back to the broker.
 
+  Waiting for a slot does not block the worker either: on a bind loss, a lost
+  channel or a shutdown it gives up its place and the delivery goes back.
+
   A worker never depends on the next bind to make progress. While it is bound
   without a channel, or holds a delivery that a store or broker failure left
   unsettled, it tries again every `:recover_after_ms`. An SMSC answer is kept in
@@ -47,6 +50,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
+
     {:ok,
      %{
        config: Keyword.fetch!(opts, :config),
@@ -68,6 +73,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
        recover_after_ms: Keyword.get(opts, :recover_after_ms, @default_recover_after_ms),
        recovery: nil,
        result: nil,
+       slot: nil,
        timer: nil,
        waited: false,
        bound: false,
@@ -116,6 +122,14 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
     end
   end
 
+  def handle_info(message, %{slot: slot} = state) when not is_nil(slot) do
+    case SubmitLimiter.answer(message, slot) do
+      {:ok, granted} -> noreply(use_slot(%{state | slot: nil, phase: :pre_submit}, granted))
+      :error -> noreply(%{state | slot: nil, phase: :pre_submit})
+      :unrelated -> noreply(state)
+    end
+  end
+
   def handle_info(_, state), do: {:noreply, state}
 
   @impl true
@@ -151,13 +165,15 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp arm_recovery(state), do: state
 
   defp unsettled?(%{inflight: nil} = state), do: state.bound and is_nil(state.channel)
-  defp unsettled?(%{phase: :awaiting_response}), do: false
+  defp unsettled?(%{phase: phase}) when phase in [:awaiting_slot, :awaiting_response], do: false
   defp unsettled?(%{inflight: {:classified, _decision, _meta}}), do: true
   defp unsettled?(%{phase: :pre_submit, bound: bound}), do: bound
   defp unsettled?(%{result: result}), do: not is_nil(result)
 
   defp recover(%{inflight: nil} = state), do: follow_bind(state)
-  defp recover(%{phase: :awaiting_response} = state), do: state
+
+  defp recover(%{phase: phase} = state) when phase in [:awaiting_slot, :awaiting_response],
+    do: state
 
   defp recover(%{inflight: {:classified, _decision, _meta}, channel: nil} = state),
     do: state |> forget() |> follow_bind()
@@ -241,7 +257,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp settle_before_close(%{phase: :pre_submit} = state), do: state
 
-  defp settle_before_close(%{phase: :awaiting_response} = state), do: forget(state)
+  defp settle_before_close(%{phase: phase} = state)
+       when phase in [:awaiting_slot, :awaiting_response],
+       do: forget(state)
 
   defp settle_before_close(%{inflight: {:basic_deliver, _, _}, result: result} = state)
        when not is_nil(result),
@@ -292,7 +310,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp forget(state) do
     if state.timer, do: :erlang.cancel_timer(state.timer)
-    %{state | inflight: nil, phase: :idle, timer: nil, result: nil}
+    if state.slot, do: SubmitLimiter.cancel(state.limiter, state.slot)
+    %{state | inflight: nil, phase: :idle, timer: nil, result: nil, slot: nil}
   end
 
   defp close_if_open(%{channel: nil} = state), do: state
@@ -329,18 +348,27 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   end
 
   defp submit_fresh(state, envelope, meta) do
-    with false <- expired?(envelope),
-         :ok <- acquire_slot(state, envelope) do
-      submit_once(state, envelope, meta)
-    else
-      _expired -> expire(state, envelope, meta)
+    cond do
+      expired?(envelope) ->
+        expire(state, envelope, meta)
+
+      is_nil(state.limiter) ->
+        submit_once(state, envelope, meta)
+
+      true ->
+        slot = SubmitLimiter.request(state.limiter, expires_in_ms: remaining_ms(envelope))
+        %{state | slot: slot, phase: :awaiting_slot}
     end
   end
 
-  defp acquire_slot(%{limiter: nil}, _envelope), do: :ok
+  defp use_slot(%{inflight: {:basic_deliver, payload, meta}} = state, granted) do
+    {:ok, envelope} = Envelope.decode(payload)
 
-  defp acquire_slot(%{limiter: limiter}, envelope),
-    do: SubmitLimiter.acquire(limiter, expires_in_ms: remaining_ms(envelope))
+    case granted do
+      :ok -> submit_once(state, envelope, meta)
+      :expired -> expire(state, envelope, meta)
+    end
+  end
 
   defp submit_once(state, envelope, meta) do
     case create_record(state, dispatching_record(state, envelope)) do

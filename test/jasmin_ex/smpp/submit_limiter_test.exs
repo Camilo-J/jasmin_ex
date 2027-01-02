@@ -131,4 +131,27 @@ defmodule JasminEx.Smpp.SubmitLimiterTest do
     advance(limiter, clock, 100)
     assert_receive {:alive, :ok}
   end
+
+  test "a request is answered by message and can be cancelled without using a slot" do
+    limiter = start_supervised!({SubmitLimiter, throughput: 20})
+    first = SubmitLimiter.request(limiter)
+    assert_receive message
+    assert SubmitLimiter.answer(message, first) == {:ok, :ok}
+    assert SubmitLimiter.answer(:something_else, first) == :unrelated
+
+    started = System.monotonic_time(:millisecond)
+    assert :ok = SubmitLimiter.cancel(limiter, SubmitLimiter.request(limiter))
+    assert SubmitLimiter.acquire(limiter) == :ok
+    assert System.monotonic_time(:millisecond) - started < 90
+    refute_received _late_answer
+  end
+
+  test "a request to a limiter that stops is reported as an error" do
+    limiter = start_supervised!({SubmitLimiter, throughput: 0.01})
+    assert :ok = SubmitLimiter.acquire(limiter)
+    request = SubmitLimiter.request(limiter)
+    stop_supervised!(SubmitLimiter)
+    assert_receive message
+    assert SubmitLimiter.answer(message, request) == :error
+  end
 end
