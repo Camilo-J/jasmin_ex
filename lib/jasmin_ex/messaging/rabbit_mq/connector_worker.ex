@@ -33,8 +33,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   """
   use GenServer
 
-  alias JasminEx.Messaging.{Envelope, SettlementJournal, StateStoreJournal}
+  alias JasminEx.Messaging.{Envelope, SettlementJournal}
   alias JasminEx.Messaging.RabbitMQ.{Client, Connection, Telemetry}
+  alias JasminEx.Messaging.RabbitMQ.ConnectorWorker.{DlrEvent, Evidence, SubmitJournal}
   alias JasminEx.Smpp.SubmitLimiter
 
   @default_response_timeout_ms 5_000
@@ -194,7 +195,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
     {:ok, envelope} = Envelope.decode(payload)
 
     with {:ok, record} <-
-           StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt),
+           SubmitJournal.read(state.store, envelope),
          {:ok, known} <- SettlementJournal.known_response(record) do
       replay_known(state, envelope, meta, known)
     else
@@ -275,7 +276,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp settle_before_close(state), do: settle_classified(state)
 
   defp recover_unclassified(state, envelope, meta) do
-    case StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt) do
+    case SubmitJournal.read(state.store, envelope) do
       {:ok, record} ->
         case SettlementJournal.known_response(record) do
           {:ok, _known} ->
@@ -296,7 +297,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp persist_unclassified(state, envelope, meta) do
     case create_record(state, dispatching_record(state, envelope)) do
       result when result in [:ok, :exists] ->
-        settle_quarantine(state, envelope, meta, evidence(envelope, :post_write, :bind_lost))
+        settle_quarantine(state, envelope, meta, Evidence.new(envelope, :post_write, :bind_lost))
 
       _ ->
         state
@@ -337,7 +338,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp dispatch_valid(state, envelope, meta) do
     if dispatchable?(state) do
-      case StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt) do
+      case SubmitJournal.read(state.store, envelope) do
         :missing -> submit_fresh(state, envelope, meta)
         {:ok, record} -> settle_known(state, envelope, meta, record)
         _ -> state
@@ -385,7 +386,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   end
 
   defp expire(state, envelope, meta) do
-    evidence = evidence(envelope, :pre_write, :validity_expired)
+    evidence = Evidence.new(envelope, :pre_write, :validity_expired)
     record = dispatching_record(state, envelope)
     {:ok, record} = SettlementJournal.record_outcome(record, {:not_sent, evidence})
 
@@ -397,7 +398,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   end
 
   defp settle_existing(state, envelope, meta) do
-    case StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt) do
+    case SubmitJournal.read(state.store, envelope) do
       {:ok, record} -> settle_known(state, envelope, meta, record)
       _ -> state
     end
@@ -446,10 +447,10 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp settle_recorded(state, envelope, meta, record) do
     case SettlementJournal.redelivery_directive(record) do
       {:retry, evidence} ->
-        settle_retry(state, envelope, meta, evidence_from(evidence, envelope))
+        settle_retry(state, envelope, meta, Evidence.restore(evidence, envelope))
 
       {:quarantine, evidence} ->
-        settle_quarantine(state, envelope, meta, evidence_from(evidence, envelope))
+        settle_quarantine(state, envelope, meta, Evidence.restore(evidence, envelope))
     end
   end
 
@@ -459,60 +460,21 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp dispatchable?(_state), do: false
 
-  defp dispatching_record(state, envelope) do
-    SettlementJournal.dispatching(
-      envelope.gateway_id,
-      envelope.attempt,
-      observed_at_ms(state),
-      envelope.enqueued_at
-    )
+  defp dispatching_record(state, envelope),
+    do: SubmitJournal.dispatching(envelope, observed_at_ms(state))
+
+  defp create_record(state, record),
+    do: SubmitJournal.create(state.store, record, state.config.default_expiry_ms)
+
+  defp record_response(state, envelope, attrs) do
+    ttl_ms = state.dlr_outcome_ttl_ms || SettlementJournal.outcome_retention_ms(7_200)
+    SubmitJournal.record_response(state.store, envelope, observed(state, attrs), ttl_ms)
   end
 
-  defp create_record(%{store: {module, _} = store, config: config}, record)
-       when is_atom(module),
-       do: StateStoreJournal.create(store, record, retention_ms(config.default_expiry_ms))
-
-  defp create_record(_state, _record), do: {:error, :unavailable}
-
-  defp retention_ms(ttl_ms), do: max(ttl_ms, SettlementJournal.min_retention_ms())
-
-  defp persist_known_response(state, envelope, attrs) do
-    ttl = state.dlr_outcome_ttl_ms || SettlementJournal.outcome_retention_ms(7_200)
-    persist_response(state, envelope, attrs, ttl, &SettlementJournal.record_known_response/2)
-  end
-
-  defp persist_response(state, envelope, attrs, ttl_ms, attach) do
-    with {:ok, record} <-
-           StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt),
-         {:ok, recorded} <-
-           attach.(record, known_attrs(state, envelope, attrs, record.dispatched_at_ms)),
-         :ok <- StateStoreJournal.write(state.store, recorded, retention_ms(ttl_ms)) do
-      {:ok, recorded.known_response}
-    end
-  end
-
-  defp known_attrs(state, envelope, attrs, dispatched_at_ms) do
-    base = %{
-      gateway_id: envelope.gateway_id,
-      connector_id: envelope.connector_id,
-      attempt: envelope.attempt,
-      smsc_id: Map.get(attrs, :smsc_id),
-      status: Map.fetch!(attrs, :status),
-      observed_at_ms: observed_at_ms(state),
-      dispatched_at_ms: dispatched_at_ms
-    }
-
-    case envelope.segment do
-      %{message_id: message_id, index: index, count: count} ->
-        Map.merge(base, %{message_id: message_id, segment_index: index, total_segments: count})
-
-      _single ->
-        base
-    end
-  end
+  defp observed(state, attrs), do: Map.put(attrs, :observed_at_ms, observed_at_ms(state))
 
   defp checkpoint_and_publish(state, envelope, meta, attrs, decision) do
-    with {:ok, known} <- persist_known_response(state, envelope, attrs),
+    with {:ok, known} <- record_response(state, envelope, attrs),
          :ok <- publish_known(state, known) do
       finish(state, decision, meta, envelope)
     else
@@ -529,12 +491,12 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
     end
   end
 
-  defp publish_known(%{dlr_publisher: fun}, known) when is_function(fun, 2) do
-    payload = known |> :json.encode() |> IO.iodata_to_binary()
-    fun.("dlr.submit_sm_resp", payload)
-  end
+  defp publish_known(state, known), do: publish_dlr(state, DlrEvent.response(known))
 
-  defp publish_known(_state, _known), do: {:error, :dlr_unavailable}
+  defp publish_dlr(%{dlr_publisher: fun}, {routing_key, payload}) when is_function(fun, 2),
+    do: fun.(routing_key, payload)
+
+  defp publish_dlr(_state, _event), do: {:error, :dlr_unavailable}
 
   defp maybe_publish_known(%{dlr_enabled: true} = state, known), do: publish_known(state, known)
   defp maybe_publish_known(_state, _known), do: :ok
@@ -546,11 +508,11 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp classify(state, envelope, meta, {:error, {:submit_rejected, :ESME_RTHROTTLED}}) do
     if state.limiter, do: SubmitLimiter.throttled(state.limiter)
-    settle_retry(state, envelope, meta, evidence(envelope, :pre_write, :throttled))
+    settle_retry(state, envelope, meta, Evidence.new(envelope, :pre_write, :throttled))
   end
 
   defp classify(state, envelope, meta, {:error, {:submit_rejected, :ESME_RMSGQFUL}}),
-    do: settle_retry(state, envelope, meta, evidence(envelope, :pre_write, :queue_full))
+    do: settle_retry(state, envelope, meta, Evidence.new(envelope, :pre_write, :queue_full))
 
   defp classify(
          state,
@@ -559,7 +521,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
          {:error, {:submit_rejected, :ESME_RSYSERR}}
        )
        when attempt < max_attempts,
-       do: settle_retry(state, envelope, meta, evidence(envelope, :pre_write, :system_error))
+       do: settle_retry(state, envelope, meta, Evidence.new(envelope, :pre_write, :system_error))
 
   defp classify(state, %{segment: segment} = envelope, meta, result) when is_map(segment) do
     classify_segment(state, envelope, meta, result)
@@ -586,16 +548,16 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp classify(state, envelope, meta, {:error, reason})
        when reason in [:disconnected, :unbinding],
-       do: settle_retry(state, envelope, meta, evidence(envelope, :pre_write, reason))
+       do: settle_retry(state, envelope, meta, Evidence.new(envelope, :pre_write, reason))
 
   defp classify(state, envelope, meta, {:unknown, reason}),
-    do: settle_quarantine(state, envelope, meta, evidence(envelope, :post_write, reason))
+    do: settle_quarantine(state, envelope, meta, Evidence.new(envelope, :post_write, reason))
 
   defp classify(state, _envelope, _meta, _unsupported), do: %{state | result: nil}
 
-  defp remember_and_finish(%{config: config} = state, envelope, meta, attrs, decision) do
-    ttl_ms = config.default_expiry_ms
-    _ = persist_response(state, envelope, attrs, ttl_ms, &SettlementJournal.remember_response/2)
+  defp remember_and_finish(state, envelope, meta, attrs, decision) do
+    ttl_ms = state.config.default_expiry_ms
+    _ = SubmitJournal.remember_response(state.store, envelope, observed(state, attrs), ttl_ms)
     finish(state, decision, meta, envelope)
   end
 
@@ -609,17 +571,17 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp classify_segment(state, envelope, meta, {:error, reason})
        when reason in [:disconnected, :unbinding] do
-    settle_retry(state, envelope, meta, evidence(envelope, :pre_write, reason))
+    settle_retry(state, envelope, meta, Evidence.new(envelope, :pre_write, reason))
   end
 
   defp classify_segment(state, envelope, meta, {:unknown, reason}) do
-    settle_quarantine(state, envelope, meta, evidence(envelope, :post_write, reason))
+    settle_quarantine(state, envelope, meta, Evidence.new(envelope, :post_write, reason))
   end
 
   defp classify_segment(state, _envelope, _meta, _unsupported), do: %{state | result: nil}
 
   defp checkpoint_segment(state, envelope, meta, attrs, decision) do
-    with {:ok, known} <- persist_known_response(state, envelope, attrs),
+    with {:ok, known} <- record_response(state, envelope, attrs),
          :ok <- maybe_publish_known(state, known) do
       finish(state, decision, meta, envelope)
     else
@@ -656,17 +618,10 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
          final?
        )
        when is_function(republish, 1) do
-    with {:ok, dispatched_at_ms} <- persist_outcome(state, envelope, journal_state, evidence),
+    with {:ok, dispatched_at_ms} <- record_outcome(state, envelope, {journal_state, evidence}),
          {:ok, action} <- fun.(envelope, evidence),
          :ok <- republish.(action),
-         :ok <-
-           maybe_publish_quarantine_dlr(
-             state,
-             envelope,
-             evidence,
-             dispatched_at_ms,
-             final?
-           ) do
+         :ok <- publish_outcome(state, envelope, evidence, dispatched_at_ms, final?) do
       emit_action(state, action, envelope)
       finish(state, :ack, meta, envelope)
     else
@@ -677,63 +632,12 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp confirm_action(state, _envelope, _meta, _journal_state, _evidence, _fun, _final?),
     do: state
 
-  defp maybe_publish_quarantine_dlr(_state, _envelope, _evidence, _dispatched_at_ms, false),
-    do: :ok
-
-  defp maybe_publish_quarantine_dlr(
-         %{dlr_enabled: true, dlr_publisher: fun} = state,
-         envelope,
-         evidence,
-         dispatched_at_ms,
-         true
-       )
-       when is_function(fun, 2) do
-    {outcome, reason} = dlr_outcome(evidence)
-
-    {gateway_id, segment_index, total_segments} = dlr_segment_identity(envelope)
-
-    payload =
-      %{
-        "gateway_id" => gateway_id,
-        "connector_id" => envelope.connector_id,
-        "attempt" => envelope.attempt,
-        "segment_index" => segment_index,
-        "total_segments" => total_segments,
-        "outcome" => outcome,
-        "reason" => reason,
-        "observed_at_ms" => observed_at_ms(state)
-      }
-      |> maybe_put_field("dispatched_at_ms", dispatched_at_ms)
-      |> :json.encode()
-      |> IO.iodata_to_binary()
-
-    fun.("dlr.submit_outcome", payload)
+  defp publish_outcome(%{dlr_enabled: true} = state, envelope, evidence, dispatched_at_ms, true) do
+    event = DlrEvent.outcome(envelope, evidence, observed_at_ms(state), dispatched_at_ms)
+    publish_dlr(state, event)
   end
 
-  defp maybe_publish_quarantine_dlr(
-         %{dlr_enabled: true},
-         _envelope,
-         _evidence,
-         _dispatched_at_ms,
-         true
-       ),
-       do: {:error, :dlr_unavailable}
-
-  defp maybe_publish_quarantine_dlr(_state, _envelope, _evidence, _dispatched_at_ms, true),
-    do: :ok
-
-  defp dlr_segment_identity(%{segment: %{message_id: message_id, index: index, count: count}}),
-    do: {message_id, index, count}
-
-  defp dlr_segment_identity(%{gateway_id: gateway_id}), do: {gateway_id, 1, 1}
-
-  defp maybe_put_field(map, _key, nil), do: map
-  defp maybe_put_field(map, key, value), do: Map.put(map, key, value)
-
-  defp dlr_outcome(%{stage: :pre_write, reason: :validity_expired}),
-    do: {"failed", "VALIDITY_EXPIRED"}
-
-  defp dlr_outcome(%{reason: reason}), do: {"unresolved", Atom.to_string(reason)}
+  defp publish_outcome(_state, _envelope, _evidence, _dispatched_at_ms, _final?), do: :ok
 
   defp retry_envelope(envelope, _evidence) do
     with {:ok, next} <- Envelope.retry(envelope), do: {:ok, {:retry, next}}
@@ -745,21 +649,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp quarantine_action(envelope, evidence), do: {:ok, {:quarantine, envelope, evidence}}
 
-  defp persist_outcome(%{store: store, config: config}, envelope, journal_state, evidence) do
-    with {:ok, record} <- StateStoreJournal.read(store, envelope.gateway_id, envelope.attempt),
-         {:ok, recorded} <- keep_or_record(record, {journal_state, evidence}),
-         :ok <-
-           StateStoreJournal.write(store, recorded, retention_ms(config.default_expiry_ms)) do
-      {:ok, record.dispatched_at_ms}
-    end
-  end
-
-  defp keep_or_record(record, outcome) do
-    case SettlementJournal.record_outcome(record, outcome) do
-      {:ok, recorded} -> {:ok, recorded}
-      {:error, :outcome_already_recorded} -> {:ok, record}
-      other -> other
-    end
+  defp record_outcome(state, envelope, outcome) do
+    ttl_ms = state.config.default_expiry_ms
+    SubmitJournal.record_outcome(state.store, envelope, outcome, ttl_ms)
   end
 
   defp expired?(envelope), do: remaining_ms(envelope) <= 0
@@ -770,42 +662,6 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
       _ -> 0
     end
   end
-
-  defp evidence(envelope, stage, reason) do
-    evidence_from(%{stage: stage, reason: reason}, envelope)
-  end
-
-  defp evidence_from(evidence, envelope) when is_map(evidence) do
-    %{
-      stage: normalize_stage(evidence[:stage] || evidence["stage"]),
-      reason: normalize_reason(evidence[:reason] || evidence["reason"]),
-      gateway_id: envelope.gateway_id,
-      connector_id: envelope.connector_id,
-      source_addr: envelope.submit_sm.source_addr,
-      destination_addr: envelope.submit_sm.destination_addr
-    }
-  end
-
-  defp normalize_stage(stage) when stage in [:pre_write, "pre_write"], do: :pre_write
-  defp normalize_stage(_stage), do: :post_write
-
-  @reasons %{
-    "bind_lost" => :bind_lost,
-    "disconnected" => :disconnected,
-    "outcome_already_recorded" => :outcome_already_recorded,
-    "queue_full" => :queue_full,
-    "response_timeout" => :response_timeout,
-    "system_error" => :system_error,
-    "throttled" => :throttled,
-    "unbinding" => :unbinding,
-    "uncertain" => :uncertain,
-    "unresolved_dispatch" => :unresolved_dispatch,
-    "validity_expired" => :validity_expired
-  }
-
-  defp normalize_reason(reason) when is_atom(reason), do: reason
-  defp normalize_reason(reason) when is_binary(reason), do: Map.get(@reasons, reason, :uncertain)
-  defp normalize_reason(_reason), do: :uncertain
 
   defp emit_action(state, {:retry, _next}, envelope) do
     Telemetry.emit([:retry], %{}, %{
