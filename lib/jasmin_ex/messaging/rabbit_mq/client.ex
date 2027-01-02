@@ -12,13 +12,13 @@ defmodule JasminEx.Messaging.RabbitMQ.Client do
   def connection_pid(%{pid: pid}), do: pid
 
   def open_channel(%{conn: conn}) do
-    case AMQP.Channel.open(conn) do
+    case while_open(fn -> AMQP.Channel.open(conn) end) do
       {:ok, ch} -> {:ok, %{pid: ch.pid, channel: ch}}
       error -> error
     end
   end
 
-  def close_channel(%{channel: ch}), do: AMQP.Channel.close(ch)
+  def close_channel(%{channel: ch}), do: while_open(fn -> AMQP.Channel.close(ch) end)
   def select_confirms(%{channel: ch}), do: AMQP.Confirm.select(ch)
 
   @classic_queue_arguments [{"x-queue-type", :longstr, "classic"}]
@@ -57,7 +57,8 @@ defmodule JasminEx.Messaging.RabbitMQ.Client do
     ]
   end
 
-  def declare_queue(%{channel: ch}, name, opts), do: AMQP.Queue.declare(ch, name, opts)
+  def declare_queue(%{channel: ch}, name, opts),
+    do: AMQP.Queue.declare(ch, name, opts)
 
   def declare_exchange(%{channel: ch}, name, type, opts),
     do: AMQP.Exchange.declare(ch, name, type, opts)
@@ -83,14 +84,23 @@ defmodule JasminEx.Messaging.RabbitMQ.Client do
   def wait_for_confirms(%{channel: ch}, ms) when is_integer(ms) and ms > 0,
     do: AMQP.Confirm.wait_for_confirms(ch, {ms, :millisecond})
 
-  def qos(%{channel: ch}, opts), do: AMQP.Basic.qos(ch, opts)
+  def qos(%{channel: ch}, opts), do: while_open(fn -> AMQP.Basic.qos(ch, opts) end)
 
   def consume(%{channel: ch}, queue, consumer, opts),
-    do: AMQP.Basic.consume(ch, queue, consumer, opts)
+    do: while_open(fn -> AMQP.Basic.consume(ch, queue, consumer, opts) end)
 
-  def cancel(%{channel: ch}, consumer_tag), do: AMQP.Basic.cancel(ch, consumer_tag)
-  def ack(%{channel: ch}, delivery_tag), do: AMQP.Basic.ack(ch, delivery_tag)
+  def cancel(%{channel: ch}, consumer_tag),
+    do: while_open(fn -> AMQP.Basic.cancel(ch, consumer_tag) end)
+
+  def ack(%{channel: ch}, delivery_tag),
+    do: while_open(fn -> AMQP.Basic.ack(ch, delivery_tag) end)
 
   def reject(%{channel: ch}, delivery_tag, opts) when is_list(opts),
-    do: AMQP.Basic.reject(ch, delivery_tag, opts)
+    do: while_open(fn -> AMQP.Basic.reject(ch, delivery_tag, opts) end)
+
+  defp while_open(operation) do
+    operation.()
+  catch
+    :exit, _reason -> {:error, :channel_closed}
+  end
 end

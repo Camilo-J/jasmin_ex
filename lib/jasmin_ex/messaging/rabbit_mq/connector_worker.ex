@@ -14,6 +14,13 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   margin, counted from the dispatch, before deciding. It waits on a timer, so
   bind loss is still handled: the delivery then goes back to the broker.
 
+  A worker never depends on the next bind to make progress. While it is bound
+  without a channel, or holds a delivery that a store or broker failure left
+  unsettled, it tries again every `:recover_after_ms`. An SMSC answer is kept in
+  memory until it is stored, so an outage does not turn it into an unknown
+  outcome. Deliveries of a channel it no longer uses are ignored, because the
+  broker hands them over again.
+
   A message past its validity is never sent. It is journaled as not sent and
   quarantined, and reported as failed with reason `VALIDITY_EXPIRED`.
 
@@ -29,6 +36,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   @default_response_timeout_ms 5_000
   @default_settle_margin_ms 5_000
+  @default_recover_after_ms 1_000
 
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name_opts(Keyword.get(opts, :name, __MODULE__)))
@@ -57,6 +65,9 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
        response_window_ms:
          Keyword.get(opts, :response_timeout_ms, @default_response_timeout_ms) +
            Keyword.get(opts, :settle_margin_ms, @default_settle_margin_ms),
+       recover_after_ms: Keyword.get(opts, :recover_after_ms, @default_recover_after_ms),
+       recovery: nil,
+       result: nil,
        timer: nil,
        waited: false,
        bound: false,
@@ -73,10 +84,10 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   @impl true
   def handle_info({:smpp_bound, id, _kind}, %{connector_id: id} = state),
-    do: {:noreply, resume(%{state | bound: true})}
+    do: noreply(resume(%{state | bound: true}))
 
   def handle_info({:smpp_bind_lost, id, _reason}, %{connector_id: id} = state),
-    do: {:noreply, teardown(%{state | bound: false})}
+    do: noreply(teardown(%{state | bound: false}))
 
   def handle_info({:report_bound, forwarder}, %{bound: true} = state) do
     send(forwarder, {:bound_report, {:smpp_bound, state.connector_id, :reconnect}})
@@ -84,24 +95,107 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   end
 
   def handle_info({:timeout, timer, :response_window_passed}, %{timer: timer} = state) do
-    {:noreply, dispatch(%{state | timer: nil, waited: true, phase: :pre_submit})}
+    noreply(dispatch(%{state | timer: nil, waited: true, phase: :pre_submit}))
   end
 
+  def handle_info({:timeout, timer, :recover}, %{recovery: timer} = state),
+    do: noreply(recover(%{state | recovery: nil}))
+
   def handle_info({:DOWN, ref, :process, _, _}, %{mon: ref} = state),
-    do: {:noreply, recover_down(state)}
+    do: noreply(recover_down(state))
 
   def handle_info({:basic_deliver, _payload, meta} = delivery, %{inflight: nil} = state) do
-    if meta[:redelivered] do
-      Telemetry.emit([:redelivery], %{}, %{connector_id: state.connector_id, redelivered: true})
-    end
+    if current_delivery?(state, meta) do
+      emit_redelivery(state, meta)
 
-    {:noreply, dispatch(%{state | inflight: delivery, phase: :pre_submit, waited: false})}
+      noreply(
+        dispatch(%{state | inflight: delivery, phase: :pre_submit, waited: false, result: nil})
+      )
+    else
+      noreply(state)
+    end
   end
 
   def handle_info(_, state), do: {:noreply, state}
 
   @impl true
+  def format_status(status) do
+    Map.new(status, fn
+      {:state, state} -> {:state, %{state | inflight: redact(state.inflight)}}
+      {:message, message} -> {:message, redact(message)}
+      {:log, events} -> {:log, Enum.map(events, &redact_event/1)}
+      other -> other
+    end)
+  end
+
+  @impl true
   def terminate(_, state), do: state |> settle_before_close() |> close_if_open()
+
+  defp redact({:basic_deliver, _payload, meta}), do: {:basic_deliver, :redacted, meta}
+  defp redact(other), do: other
+
+  defp redact_event({:in, message}), do: {:in, redact(message)}
+  defp redact_event({:in, message, from}), do: {:in, redact(message), from}
+  defp redact_event(event), do: redact(event)
+
+  defp noreply(state), do: {:noreply, arm_recovery(state)}
+
+  defp arm_recovery(%{recovery: nil} = state) do
+    if unsettled?(state) do
+      %{state | recovery: :erlang.start_timer(state.recover_after_ms, self(), :recover)}
+    else
+      state
+    end
+  end
+
+  defp arm_recovery(state), do: state
+
+  defp unsettled?(%{inflight: nil} = state), do: state.bound and is_nil(state.channel)
+  defp unsettled?(%{phase: :awaiting_response}), do: false
+  defp unsettled?(%{inflight: {:classified, _decision, _meta}}), do: true
+  defp unsettled?(%{phase: :pre_submit, bound: bound}), do: bound
+  defp unsettled?(%{result: result}), do: not is_nil(result)
+
+  defp recover(%{inflight: nil} = state), do: follow_bind(state)
+  defp recover(%{phase: :awaiting_response} = state), do: state
+
+  defp recover(%{inflight: {:classified, _decision, _meta}, channel: nil} = state),
+    do: state |> forget() |> follow_bind()
+
+  defp recover(%{inflight: {:classified, _decision, _meta}} = state),
+    do: state |> settle_classified() |> follow_bind()
+
+  defp recover(%{phase: :pre_submit, bound: true} = state), do: dispatch(state)
+  defp recover(%{phase: :pre_submit} = state), do: state
+  defp recover(%{result: nil} = state), do: state
+  defp recover(state), do: state |> settle_result() |> follow_bind()
+
+  defp follow_bind(%{inflight: nil, bound: true} = state), do: consume(state)
+  defp follow_bind(%{inflight: nil} = state), do: close_if_open(state)
+  defp follow_bind(state), do: state
+
+  defp settle_result(%{inflight: {:basic_deliver, payload, meta}, result: result} = state) do
+    {:ok, envelope} = Envelope.decode(payload)
+
+    with {:ok, record} <-
+           StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt),
+         {:ok, known} <- SettlementJournal.known_response(record) do
+      replay_known(state, envelope, meta, known)
+    else
+      _not_stored -> classify(state, envelope, meta, result)
+    end
+  end
+
+  defp current_delivery?(%{channel: nil}, _meta), do: false
+
+  defp current_delivery?(%{consumer_tag: current}, meta),
+    do: Map.get(meta, :consumer_tag, current) == current
+
+  defp emit_redelivery(state, meta) do
+    if meta[:redelivered] do
+      Telemetry.emit([:redelivery], %{}, %{connector_id: state.connector_id, redelivered: true})
+    end
+  end
 
   defp consume(%{channel: ch} = state) when not is_nil(ch), do: state
 
@@ -149,6 +243,10 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp settle_before_close(%{phase: :awaiting_response} = state), do: forget(state)
 
+  defp settle_before_close(%{inflight: {:basic_deliver, _, _}, result: result} = state)
+       when not is_nil(result),
+       do: settle_result(state)
+
   defp settle_before_close(%{inflight: {:basic_deliver, payload, meta}} = state) do
     case Envelope.decode(payload) do
       {:ok, envelope} -> recover_unclassified(state, envelope, meta)
@@ -194,7 +292,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp forget(state) do
     if state.timer, do: :erlang.cancel_timer(state.timer)
-    %{state | inflight: nil, phase: :idle, timer: nil}
+    %{state | inflight: nil, phase: :idle, timer: nil, result: nil}
   end
 
   defp close_if_open(%{channel: nil} = state), do: state
@@ -247,7 +345,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp submit_once(state, envelope, meta) do
     case create_record(state, dispatching_record(state, envelope)) do
       :ok ->
-        classify(%{state | phase: :submit_attempted}, envelope, meta, state.submit.(envelope))
+        result = state.submit.(envelope)
+        classify(%{state | phase: :submit_attempted, result: result}, envelope, meta, result)
 
       :exists ->
         settle_existing(state, envelope, meta)
@@ -259,23 +358,13 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp expire(state, envelope, meta) do
     evidence = evidence(envelope, :pre_write, :validity_expired)
+    record = dispatching_record(state, envelope)
+    {:ok, record} = SettlementJournal.record_outcome(record, {:not_sent, evidence})
 
-    case StateStoreJournal.read(state.store, envelope.gateway_id, envelope.attempt) do
-      {:ok, _record} ->
-        settle_quarantine(state, envelope, meta, evidence)
-
-      :missing ->
-        record = dispatching_record(state, envelope)
-        {:ok, record} = SettlementJournal.record_outcome(record, {:not_sent, evidence})
-
-        case create_record(state, record) do
-          :ok -> settle_quarantine(state, envelope, meta, evidence)
-          :exists -> settle_existing(state, envelope, meta)
-          _ -> state
-        end
-
-      _ ->
-        state
+    case create_record(state, record) do
+      :ok -> settle_quarantine(state, envelope, meta, evidence)
+      :exists -> settle_existing(state, envelope, meta)
+      _ -> state
     end
   end
 
@@ -474,7 +563,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
   defp classify(state, envelope, meta, {:unknown, reason}),
     do: settle_quarantine(state, envelope, meta, evidence(envelope, :post_write, reason))
 
-  defp classify(state, _envelope, _meta, _other), do: state
+  defp classify(state, _envelope, _meta, _unsupported), do: %{state | result: nil}
 
   defp remember_and_finish(%{config: config} = state, envelope, meta, attrs, decision) do
     ttl_ms = config.default_expiry_ms
@@ -499,7 +588,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
     settle_quarantine(state, envelope, meta, evidence(envelope, :post_write, reason))
   end
 
-  defp classify_segment(state, _envelope, _meta, _other), do: state
+  defp classify_segment(state, _envelope, _meta, _unsupported), do: %{state | result: nil}
 
   defp checkpoint_segment(state, envelope, meta, attrs, decision) do
     with {:ok, known} <- persist_known_response(state, envelope, attrs),
@@ -717,6 +806,8 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
       {:ok, %{message_count: n}} when is_integer(n) -> n
       _ -> 0
     end
+  catch
+    :exit, _reason -> 0
   end
 
   defp finish(state, decision, meta, envelope \\ nil) do
@@ -733,7 +824,7 @@ defmodule JasminEx.Messaging.RabbitMQ.ConnectorWorker do
 
   defp settle_classified(%{inflight: {:classified, decision, meta}} = state) do
     case apply_settle(state, decision, meta) do
-      :ok -> %{state | inflight: nil, phase: :idle}
+      :ok -> %{state | inflight: nil, phase: :idle, result: nil}
       _ -> state
     end
   end
