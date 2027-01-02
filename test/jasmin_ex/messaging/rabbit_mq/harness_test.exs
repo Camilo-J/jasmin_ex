@@ -100,7 +100,7 @@ defmodule JasminEx.Messaging.RabbitMQ.HarnessTest do
     assert compose =~ RabbitMQHarness.allowed_image()
     assert compose =~ "host_ip: 127.0.0.1"
     assert compose =~ "healthcheck:"
-    assert compose =~ "rabbitmq-diagnostics"
+    assert compose =~ ~s("rabbitmq-diagnostics", "-q", "check_port_listener", "5672")
     refute compose =~ "://"
   end
 
