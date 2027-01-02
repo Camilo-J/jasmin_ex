@@ -5,6 +5,8 @@ defmodule JasminEx.HttpApi.Supervisor do
   alias JasminEx.HttpApi.Metrics
   alias JasminEx.HttpApi.Router
   alias JasminEx.Routing.Router, as: RoutingRouter
+  alias JasminEx.Routing.SingleFlight
+  alias JasminEx.Routing.VerifiedCredentials
 
   @spec start_link(keyword()) :: Supervisor.on_start()
   def start_link(opts), do: Supervisor.start_link(__MODULE__, opts, name_opts(opts))
@@ -25,6 +27,7 @@ defmodule JasminEx.HttpApi.Supervisor do
   def init(opts) do
     config = Keyword.fetch!(opts, :config)
     metrics = Keyword.get(opts, :metrics, Metrics)
+    single_flight = Keyword.get(opts, :single_flight, SingleFlight)
     router = Keyword.get(opts, :router, RoutingRouter)
     queue = Keyword.get(opts, :queue)
     pipeline = Keyword.get(opts, :pipeline, JasminEx.MtSubmitPipeline)
@@ -38,6 +41,7 @@ defmodule JasminEx.HttpApi.Supervisor do
     Supervisor.init(
       [
         %{id: Metrics, start: {Metrics, :start_link, [[name: metrics]]}},
+        {SingleFlight, name: single_flight},
         {Bandit,
          [
            plug:
@@ -45,6 +49,7 @@ defmodule JasminEx.HttpApi.Supervisor do
               %{
                 metrics: metrics,
                 router: router,
+                verified_credentials: VerifiedCredentials.new(single_flight: single_flight),
                 queue: queue,
                 pipeline: pipeline,
                 concat_reference: concat_reference,

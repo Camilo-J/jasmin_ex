@@ -4,7 +4,6 @@ defmodule JasminEx.Routing do
   """
 
   alias JasminEx.Routing.ConnectorRef
-  alias JasminEx.Routing.Credential
   alias JasminEx.Routing.Group
   alias JasminEx.Routing.Routable
   alias JasminEx.Routing.Route
@@ -13,6 +12,7 @@ defmodule JasminEx.Routing do
   alias JasminEx.Routing.State
   alias JasminEx.Routing.Telemetry
   alias JasminEx.Routing.User
+  alias JasminEx.Routing.VerifiedCredentials
 
   defdelegate snapshot(server), to: Router
   defdelegate put_group(server, attrs), to: Router
@@ -23,31 +23,39 @@ defmodule JasminEx.Routing do
   defdelegate set_dlr_level(server, uid, value), to: Router
   defdelegate set_http_set_dlr_method(server, uid, value), to: Router
 
-  @spec authenticate(GenServer.server(), String.t(), term()) ::
+  @doc "Checks a password and that its user may send. Without a cache, every call runs the slow hash."
+  @spec authenticate(GenServer.server(), String.t(), term(), VerifiedCredentials.t() | nil) ::
           {:ok, User.t()} | {:error, :invalid_credentials | :user_disabled | :group_disabled}
-  def authenticate(server, username, secret) do
-    authenticate_snapshot(Router.snapshot(server), username, secret)
+  def authenticate(server, username, secret, cache \\ nil) do
+    authenticate_snapshot(Router.snapshot(server), username, secret, cache)
   end
 
-  @spec authenticate_snapshot(State.t(), String.t(), term()) ::
+  @spec authenticate_snapshot(State.t(), String.t(), term(), VerifiedCredentials.t() | nil) ::
           {:ok, User.t()} | {:error, :invalid_credentials | :user_disabled | :group_disabled}
-  def authenticate_snapshot(%State{} = state, username, secret) do
+  def authenticate_snapshot(%State{} = state, username, secret, cache \\ nil) do
     result =
       case find_user(state.users, username) do
         nil -> {:error, :invalid_credentials}
-        user -> eligibility(state, user, secret)
+        user -> eligibility(state, user, secret, cache)
       end
 
     Telemetry.emit([:auth], %{}, %{result: class(result)})
     result
   end
 
-  defp eligibility(state, user, secret) do
+  defp eligibility(state, user, secret, cache) do
     cond do
-      not Credential.verify(user.credential, secret) -> {:error, :invalid_credentials}
-      not user.enabled -> {:error, :user_disabled}
-      not group_enabled?(state, user.gid) -> {:error, :group_disabled}
-      true -> {:ok, user}
+      not VerifiedCredentials.verify(cache, user.credential, secret) ->
+        {:error, :invalid_credentials}
+
+      not user.enabled ->
+        {:error, :user_disabled}
+
+      not group_enabled?(state, user.gid) ->
+        {:error, :group_disabled}
+
+      true ->
+        {:ok, user}
     end
   end
 

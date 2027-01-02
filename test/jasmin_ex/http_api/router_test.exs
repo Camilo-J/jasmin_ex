@@ -848,6 +848,7 @@ defmodule JasminEx.HttpApi.RouterTest do
             {_flags,
              [
                _metrics,
+               _single_flight,
                %{start: {Bandit, :start_link, [[{:plug, {_router, plug_opts}} | _]]}}
              ]}} = JasminEx.HttpApi.Supervisor.init(supervisor_opts)
 
