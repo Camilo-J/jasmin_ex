@@ -113,7 +113,7 @@ defmodule JasminEx.HttpApi.Router do
          {:ok, conn, params} <- parse_form(conn),
          :ok <- reject_query_credentials(conn),
          :ok <- reject_unknown(params, allowed),
-         {:ok, user} <- authenticate(opts(conn).router, params) do
+         {:ok, user} <- authenticate(opts(conn), params) do
       {:ok, conn, user, params}
     end
   end
@@ -131,14 +131,14 @@ defmodule JasminEx.HttpApi.Router do
     end
   end
 
-  defp authenticate(router, params) do
+  defp authenticate(opts, params) do
     username = Map.get(params, "username", "")
     password = Map.get(params, "password", "")
 
     if username == "" or password == "" do
       {:error, :invalid_credentials}
     else
-      Routing.authenticate(router, username, password)
+      Routing.authenticate(opts.router, username, password, opts[:verified_credentials])
     end
   end
 

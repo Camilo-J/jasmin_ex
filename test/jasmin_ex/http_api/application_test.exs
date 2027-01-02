@@ -48,6 +48,7 @@ defmodule JasminEx.HttpApi.ApplicationTest do
             {_flags,
              [
                _metrics,
+               _single_flight,
                %{start: {Bandit, :start_link, [[{:plug, {_router, plug_opts}} | _]]}}
              ]}} = HttpSupervisor.init(opts)
 
@@ -89,7 +90,9 @@ defmodule JasminEx.HttpApi.ApplicationTest do
     {HttpSupervisor, opts} = List.last(children)
     assert opts[:submit_validity] == %{"fast" => 60, "plain" => 86_400}
 
-    assert {:ok, {_flags, [_metrics, %{start: {Bandit, :start_link, [[{:plug, plug} | _]]}}]}} =
+    assert {:ok,
+            {_flags,
+             [_metrics, _single_flight, %{start: {Bandit, :start_link, [[{:plug, plug} | _]]}}]}} =
              HttpSupervisor.init(opts)
 
     assert {_router, %{submit_validity: %{"fast" => 60}}} = plug

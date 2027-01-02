@@ -255,6 +255,10 @@ Typed HTTP 400 bodies keep the existing `error:<reason>\n` contract:
 | `invalid_content` | Text cannot be represented, or hex bytes fail the coding's structure |
 | `message_too_long` | Encoded wire octets exceed 254 |
 
+### Authentication cost
+
+Passwords are stored with a hash that is slow on purpose, about 60 ms of CPU per check. After a correct password, the gateway remembers for 5 minutes, in memory only, a keyed fingerprint of it, so the following requests skip the slow hash. A changed password, a disabled user and a disabled group take effect on the next request. Simultaneous requests with the same user and password share one check. A wrong password is never remembered, so repeating it costs the full check again.
+
 ### Idempotent submission
 
 `POST /send` accepts an optional `Idempotency-Key` request header, so a client can retry without sending the same SMS twice. Without the header nothing changes.

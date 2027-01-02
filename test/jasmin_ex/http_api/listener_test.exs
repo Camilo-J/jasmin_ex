@@ -3,6 +3,10 @@ defmodule JasminEx.HttpApi.ListenerTest do
 
   alias JasminEx.HttpApi.Config
   alias JasminEx.HttpApi.Supervisor, as: HttpSupervisor
+  alias JasminEx.Routing
+  alias JasminEx.Routing.Config, as: RoutingConfig
+  alias JasminEx.Routing.Credential
+  alias JasminEx.Routing.Router, as: RoutingRouter
 
   test "occupied port fails the supervised child" do
     {:ok, occupied} =
@@ -49,6 +53,40 @@ defmodule JasminEx.HttpApi.ListenerTest do
     assert send_get.body == "error:method_not_allowed\n"
   end
 
+  @tag :tmp_dir
+  test "a client that keeps sending the same password is verified in full once, also at the same time",
+       ctx do
+    config = RoutingConfig.new(snapshot_path: Path.join(ctx.tmp_dir, "routing.json"))
+    router = start_supervised!({RoutingRouter, name: nil, config: config})
+    {:ok, _user} = Routing.put_user(router, uid: "u1", username: "alice", secret: "s3cret")
+
+    sup =
+      start_supervised!(
+        {HttpSupervisor,
+         [
+           config: Config.new(enabled: true, port: 0),
+           metrics: :"http-metrics-#{System.unique_integer([:positive])}",
+           router: router
+         ]}
+      )
+
+    port = HttpSupervisor.port(sup)
+    verify = {Credential, :verify, 2}
+    :erlang.trace_pattern(verify, true, [:call_count])
+    on_exit(fn -> :erlang.trace_pattern(verify, false, [:call_count]) end)
+
+    first_requests = for _ <- 1..10, do: Task.async(fn -> http_send(port, "s3cret") end)
+
+    for response <- Task.await_many(first_requests) ++ [http_send(port, "s3cret")] do
+      assert response.body == "error:missing_publisher\n"
+    end
+
+    assert :erlang.trace_info(verify, :call_count) == {:call_count, 1}
+
+    assert http_send(port, "wrong").body == "error:invalid_credentials\n"
+    assert :erlang.trace_info(verify, :call_count) == {:call_count, 2}
+  end
+
   defp eaddrinuse?(:eaddrinuse), do: true
 
   defp eaddrinuse?(tuple) when is_tuple(tuple),
@@ -56,15 +94,25 @@ defmodule JasminEx.HttpApi.ListenerTest do
 
   defp eaddrinuse?(_reason), do: false
 
-  defp http_get(port, path) do
+  defp http_get(port, path),
+    do: http(port, "GET #{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+
+  defp http_send(port, password) do
+    body = URI.encode_query(username: "alice", password: password, to: "1", content: "hi")
+
+    http(
+      port,
+      "POST /send HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n" <>
+        "Content-Type: application/x-www-form-urlencoded\r\n" <>
+        "Content-Length: #{byte_size(body)}\r\n\r\n" <> body
+    )
+  end
+
+  defp http(port, request) do
     {:ok, socket} =
       :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, packet: :raw, active: false], 1_000)
 
-    :ok =
-      :gen_tcp.send(
-        socket,
-        "GET #{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-      )
+    :ok = :gen_tcp.send(socket, request)
 
     raw = recv_all(socket, [])
     :gen_tcp.close(socket)
